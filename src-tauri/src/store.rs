@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-fn song_dir(base: &Path, slug: &str) -> Result<PathBuf, String> {
+pub fn song_dir(base: &Path, slug: &str) -> Result<PathBuf, String> {
     if slug.is_empty()
         || !slug
             .chars()
@@ -16,6 +16,22 @@ fn song_dir(base: &Path, slug: &str) -> Result<PathBuf, String> {
 
 pub fn original_path(base: &Path, slug: &str) -> Result<PathBuf, String> {
     Ok(song_dir(base, slug)?.join("original.wav"))
+}
+
+pub fn subtitles_path(base: &Path, slug: &str) -> Result<PathBuf, String> {
+    Ok(song_dir(base, slug)?.join("subtitles.srt"))
+}
+
+pub fn write_subtitles(base: &Path, slug: &str, contents: &str) -> Result<(), String> {
+    let dir = song_dir(base, slug)?;
+    let path = subtitles_path(base, slug)?;
+    let temp = dir.join("subtitles.srt.tmp");
+    fs::write(&temp, contents).map_err(|e| format!("Could not write subtitles: {e}"))?;
+    if let Err(err) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("Could not write subtitles: {err}"));
+    }
+    Ok(())
 }
 
 pub fn set_status(

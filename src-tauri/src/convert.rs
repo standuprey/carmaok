@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::library::{self, Song};
 use crate::store;
+use crate::transcribe::{self, TranscribeRunner};
 
 const INTERRUPTED_ERROR: &str =
-    "Conversion interrupted: the app closed before separation finished";
+    "Conversion interrupted: the app closed before conversion finished";
 
 #[derive(Clone)]
 pub struct SeparationRunner {
@@ -25,6 +26,21 @@ impl SeparationRunner {
         Self {
             poetry: PathBuf::from("poetry"),
             separation_dir,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ConversionRunner {
+    pub separation: SeparationRunner,
+    pub transcription: TranscribeRunner,
+}
+
+impl ConversionRunner {
+    pub fn from_env() -> Self {
+        Self {
+            separation: SeparationRunner::from_env(),
+            transcription: TranscribeRunner::from_env(),
         }
     }
 }
@@ -54,7 +70,7 @@ fn lock_idle(state: &ConversionState) -> Result<std::sync::MutexGuard<'_, bool>,
     Ok(guard)
 }
 
-fn spawn_conversion(base: &Path, slug: &str, state: &ConversionState, runner: SeparationRunner) {
+fn spawn_conversion(base: &Path, slug: &str, state: &ConversionState, runner: ConversionRunner) {
     let slot = state.running.clone();
     let worker_slot = slot.clone();
     let base_buf = base.to_path_buf();
@@ -62,15 +78,10 @@ fn spawn_conversion(base: &Path, slug: &str, state: &ConversionState, runner: Se
     let spawned = std::thread::Builder::new()
         .name("separation".to_string())
         .spawn(move || {
-            let result = separate(&runner, &base_buf, &slug_buf);
+            let result = run_conversion(&runner, &base_buf, &slug_buf);
             let update = match result {
                 Ok(()) => store::set_status(&base_buf, &slug_buf, "ready", None),
-                Err(detail) => store::set_status(
-                    &base_buf,
-                    &slug_buf,
-                    "failed",
-                    Some(&format!("Separation failed: {detail}")),
-                ),
+                Err(detail) => store::set_status(&base_buf, &slug_buf, "failed", Some(&detail)),
             };
             let _ = update;
             if let Ok(mut running) = worker_slot.lock() {
@@ -85,9 +96,34 @@ fn spawn_conversion(base: &Path, slug: &str, state: &ConversionState, runner: Se
             base,
             slug,
             "failed",
-            Some(&format!("Separation failed: could not start worker: {err}")),
+            Some(&format!("Conversion failed: could not start worker: {err}")),
         );
     }
+}
+
+fn run_conversion(runner: &ConversionRunner, base: &Path, slug: &str) -> Result<(), String> {
+    let song_dir = store::song_dir(base, slug)?;
+    let stems_exist =
+        song_dir.join("vocals.wav").exists() && song_dir.join("instrumental.wav").exists();
+    if !stems_exist {
+        separate(&runner.separation, base, slug)
+            .map_err(|detail| format!("Separation failed: {detail}"))?;
+    }
+    for name in ["vocals.wav", "instrumental.wav"] {
+        if !song_dir.join(name).exists() {
+            return Err(format!(
+                "Separation failed: separation helper did not write {name}"
+            ));
+        }
+    }
+    store::set_status(base, slug, "converting", None)?;
+    transcribe::transcribe_song(&runner.transcription, base, slug)?;
+    for name in ["vocals.wav", "instrumental.wav", "subtitles.srt"] {
+        if !song_dir.join(name).exists() {
+            return Err(format!("Conversion failed: missing {name} after conversion"));
+        }
+    }
+    Ok(())
 }
 
 fn parse_progress_line(line: &str) -> Option<u8> {
@@ -169,14 +205,14 @@ pub fn convert_recording(
     name: &str,
     state: &ConversionState,
 ) -> Result<Vec<Song>, String> {
-    convert_recording_with(base, name, state, &SeparationRunner::from_env())
+    convert_recording_with(base, name, state, &ConversionRunner::from_env())
 }
 
 pub fn convert_recording_with(
     base: &Path,
     name: &str,
     state: &ConversionState,
-    runner: &SeparationRunner,
+    runner: &ConversionRunner,
 ) -> Result<Vec<Song>, String> {
     let mut guard = lock_idle(state)?;
     let songs = library::convert(base, name)?;
@@ -198,14 +234,14 @@ pub fn retry_conversion(
     slug: &str,
     state: &ConversionState,
 ) -> Result<Vec<Song>, String> {
-    retry_conversion_with(base, slug, state, &SeparationRunner::from_env())
+    retry_conversion_with(base, slug, state, &ConversionRunner::from_env())
 }
 
 pub fn retry_conversion_with(
     base: &Path,
     slug: &str,
     state: &ConversionState,
-    runner: &SeparationRunner,
+    runner: &ConversionRunner,
 ) -> Result<Vec<Song>, String> {
     let mut guard = lock_idle(state)?;
     let songs = library::scan_songs(base)?;
@@ -248,8 +284,11 @@ mod tests {
     use super::*;
     use crate::library;
     use crate::store;
+    use crate::transcribe::{SpeechToText, TranscribeRunner, DEFAULT_STT_MODEL, MAX_UPLOAD_BYTES};
+    use serde_json::{json, Value};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn temp_base(label: &str) -> PathBuf {
@@ -267,12 +306,20 @@ mod tests {
         dir
     }
 
-    fn fake_runner(dir: &Path) -> SeparationRunner {
+    fn write_script(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    fn fake_separation(dir: &Path) -> SeparationRunner {
         let script = dir.join("poetry");
-        fs::write(
+        write_script(
             &script,
             r#"#!/bin/sh
 dir=$(dirname "$0")
+printf 'run\n' >> "$dir/separations"
 if [ -f "$dir/fail" ]; then
   printf 'htdemucs_ft model not available' >&2
   exit 1
@@ -290,15 +337,90 @@ printf 'vocals' > "$6/vocals.wav"
 printf 'instrumental' > "$6/instrumental.wav"
 exit 0
 "#,
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        );
         SeparationRunner {
             poetry: script,
             separation_dir: dir.to_path_buf(),
         }
+    }
+
+    fn fake_ffmpeg(dir: &Path) -> PathBuf {
+        let script = dir.join("ffmpeg");
+        write_script(
+            &script,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ -f "$dir/hold_ffmpeg" ]; then
+  while [ -f "$dir/hold_ffmpeg" ]; do sleep 0.02; done
+fi
+for last; do :; done
+printf 'mp3' > "$last"
+exit 0
+"#,
+        );
+        script
+    }
+
+    fn segments_response() -> Value {
+        json!({
+            "text": "Hello",
+            "segments": [
+                { "start": 1.2, "end": 3.4, "text": "Hello" }
+            ]
+        })
+    }
+
+    #[derive(Clone)]
+    struct SttControl {
+        response: Arc<Mutex<Result<Value, String>>>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl SttControl {
+        fn new(response: Result<Value, String>) -> Self {
+            Self {
+                response: Arc::new(Mutex::new(response)),
+                calls: Arc::new(Mutex::new(0)),
+            }
+        }
+
+        fn set_response(&self, response: Result<Value, String>) {
+            *self.response.lock().unwrap() = response;
+        }
+
+        fn calls(&self) -> usize {
+            *self.calls.lock().unwrap()
+        }
+    }
+
+    struct FakeStt(SttControl);
+
+    impl SpeechToText for FakeStt {
+        fn transcribe(&self, _audio: &Path, _model: &str, _api_key: &str) -> Result<Value, String> {
+            *self.0.calls.lock().unwrap() += 1;
+            self.0.response.lock().unwrap().clone()
+        }
+    }
+
+    fn test_runner(dir: &Path) -> (ConversionRunner, SttControl) {
+        let control = SttControl::new(Ok(segments_response()));
+        let runner = ConversionRunner {
+            separation: fake_separation(dir),
+            transcription: TranscribeRunner {
+                ffmpeg: fake_ffmpeg(dir),
+                api_key: Some("test-key".to_string()),
+                model: DEFAULT_STT_MODEL.to_string(),
+                client: Arc::new(FakeStt(control.clone())),
+                max_upload_bytes: MAX_UPLOAD_BYTES,
+            },
+        };
+        (runner, control)
+    }
+
+    fn separation_runs(dir: &Path) -> usize {
+        fs::read_to_string(dir.join("separations"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
     }
 
     fn wait_for_status(base: &Path, slug: &str, expected: &str) -> Song {
@@ -335,12 +457,12 @@ exit 0
     }
 
     #[test]
-    fn separates_recording_into_ready_with_original_and_stems() {
+    fn converts_recording_into_ready_with_stems_and_subtitles() {
         let dir = temp_base("ready");
         let base = dir.join("data");
         library::init(&base).unwrap();
         fs::write(library::recording_path(&base), b"RIFF....WAVE").unwrap();
-        let runner = fake_runner(&dir);
+        let (runner, stt) = test_runner(&dir);
         fs::write(dir.join("hold"), b"1").unwrap();
         fs::write(dir.join("progress"), b"1").unwrap();
         let state = ConversionState::default();
@@ -365,6 +487,7 @@ exit 0
         assert_eq!(songs[0].status, "ready");
         assert_eq!(songs[0].error, None);
         assert_eq!(songs[0].progress, None);
+        assert_eq!(stt.calls(), 1);
         assert_eq!(
             fs::read(base.join("songs/my-song/original.wav")).unwrap(),
             b"RIFF....WAVE"
@@ -377,6 +500,10 @@ exit 0
             fs::read(base.join("songs/my-song/instrumental.wav")).unwrap(),
             b"instrumental"
         );
+        assert_eq!(
+            fs::read_to_string(base.join("songs/my-song/subtitles.srt")).unwrap(),
+            "1\n00:00:01,200 --> 00:00:03,400\nHello\n"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -386,7 +513,7 @@ exit 0
         let base = dir.join("data");
         library::init(&base).unwrap();
         fs::write(library::recording_path(&base), b"RIFF....WAVE").unwrap();
-        let runner = fake_runner(&dir);
+        let (runner, stt) = test_runner(&dir);
         fs::write(dir.join("fail"), b"1").unwrap();
         let state = ConversionState::default();
 
@@ -396,11 +523,13 @@ exit 0
             failed.error.as_deref(),
             Some("Separation failed: htdemucs_ft model not available")
         );
+        assert_eq!(stt.calls(), 0);
         assert_eq!(
             fs::read(base.join("songs/my-song/original.wav")).unwrap(),
             b"RIFF....WAVE"
         );
         assert!(!base.join("songs/my-song/vocals.wav").exists());
+        assert!(!base.join("songs/my-song/subtitles.srt").exists());
 
         fs::remove_file(dir.join("fail")).unwrap();
         let retried = retry_conversion_with(&base, "my-song", &state, &runner).unwrap();
@@ -409,6 +538,7 @@ exit 0
         assert_eq!(ready.error, None);
         assert!(base.join("songs/my-song/vocals.wav").exists());
         assert!(base.join("songs/my-song/instrumental.wav").exists());
+        assert!(base.join("songs/my-song/subtitles.srt").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -418,7 +548,7 @@ exit 0
         let base = dir.join("data");
         library::init(&base).unwrap();
         fs::write(library::recording_path(&base), b"RIFF....WAVE").unwrap();
-        let runner = fake_runner(&dir);
+        let (runner, _stt) = test_runner(&dir);
         fs::write(dir.join("missing"), b"1").unwrap();
         let state = ConversionState::default();
 
@@ -460,10 +590,159 @@ exit 0
             b"RIFF....WAVE"
         );
 
-        let runner = fake_runner(&dir);
+        let (runner, _stt) = test_runner(&dir);
         let state = ConversionState::default();
         retry_conversion_with(&base, "long-take", &state, &runner).unwrap();
         wait_for_status(&base, "long-take", "ready");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_key_keeps_stems_and_retry_skips_separation() {
+        let dir = temp_base("missing_key");
+        let base = dir.join("data");
+        library::init(&base).unwrap();
+        fs::write(library::recording_path(&base), b"RIFF....WAVE").unwrap();
+        let (mut runner, stt) = test_runner(&dir);
+        runner.transcription.api_key = None;
+        let state = ConversionState::default();
+
+        convert_recording_with(&base, "My Song", &state, &runner).unwrap();
+        let failed = wait_for_status(&base, "my-song", "failed");
+        assert_eq!(failed.error.as_deref(), Some("OPENROUTER_API_KEY is not set"));
+        assert_eq!(stt.calls(), 0);
+        assert_eq!(separation_runs(&dir), 1);
+        assert_eq!(
+            fs::read(base.join("songs/my-song/original.wav")).unwrap(),
+            b"RIFF....WAVE"
+        );
+        assert_eq!(
+            fs::read(base.join("songs/my-song/vocals.wav")).unwrap(),
+            b"vocals"
+        );
+        assert_eq!(
+            fs::read(base.join("songs/my-song/instrumental.wav")).unwrap(),
+            b"instrumental"
+        );
+        assert!(!base.join("songs/my-song/subtitles.srt").exists());
+
+        runner.transcription.api_key = Some("test-key".to_string());
+        let retried = retry_conversion_with(&base, "my-song", &state, &runner).unwrap();
+        assert_eq!(retried[0].status, "converting");
+        let ready = wait_for_status(&base, "my-song", "ready");
+        assert_eq!(ready.error, None);
+        assert_eq!(separation_runs(&dir), 1);
+        assert_eq!(stt.calls(), 1);
+        assert_eq!(
+            fs::read_to_string(base.join("songs/my-song/subtitles.srt")).unwrap(),
+            "1\n00:00:01,200 --> 00:00:03,400\nHello\n"
+        );
+        assert_eq!(
+            fs::read(base.join("songs/my-song/vocals.wav")).unwrap(),
+            b"vocals"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn response_without_segments_fails_without_subtitles_and_retry_reuses_stems() {
+        let dir = temp_base("no_segments");
+        let base = dir.join("data");
+        library::init(&base).unwrap();
+        fs::write(library::recording_path(&base), b"RIFF....WAVE").unwrap();
+        let (runner, stt) = test_runner(&dir);
+        stt.set_response(Ok(json!({ "text": "Hello" })));
+        let state = ConversionState::default();
+
+        convert_recording_with(&base, "My Song", &state, &runner).unwrap();
+        let failed = wait_for_status(&base, "my-song", "failed");
+        assert!(failed
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("segment"));
+        assert!(!base.join("songs/my-song/subtitles.srt").exists());
+        assert!(base.join("songs/my-song/vocals.wav").exists());
+        assert!(base.join("songs/my-song/instrumental.wav").exists());
+        assert_eq!(separation_runs(&dir), 1);
+        assert_eq!(stt.calls(), 1);
+
+        stt.set_response(Ok(segments_response()));
+        retry_conversion_with(&base, "my-song", &state, &runner).unwrap();
+        let ready = wait_for_status(&base, "my-song", "ready");
+        assert_eq!(ready.error, None);
+        assert_eq!(separation_runs(&dir), 1);
+        assert_eq!(stt.calls(), 2);
+        assert!(base.join("songs/my-song/subtitles.srt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_error_fails_keeps_stems_and_allows_retry() {
+        let dir = temp_base("api_error");
+        let base = dir.join("data");
+        library::init(&base).unwrap();
+        fs::write(library::recording_path(&base), b"RIFF....WAVE").unwrap();
+        let (runner, stt) = test_runner(&dir);
+        stt.set_response(Err(
+            "Transcription failed: OpenRouter returned Invalid API key".to_string(),
+        ));
+        let state = ConversionState::default();
+
+        convert_recording_with(&base, "My Song", &state, &runner).unwrap();
+        let failed = wait_for_status(&base, "my-song", "failed");
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("Transcription failed: OpenRouter returned Invalid API key")
+        );
+        assert!(!base.join("songs/my-song/subtitles.srt").exists());
+        assert_eq!(
+            fs::read(base.join("songs/my-song/original.wav")).unwrap(),
+            b"RIFF....WAVE"
+        );
+        assert_eq!(
+            fs::read(base.join("songs/my-song/vocals.wav")).unwrap(),
+            b"vocals"
+        );
+        assert_eq!(
+            fs::read(base.join("songs/my-song/instrumental.wav")).unwrap(),
+            b"instrumental"
+        );
+
+        stt.set_response(Ok(segments_response()));
+        retry_conversion_with(&base, "my-song", &state, &runner).unwrap();
+        wait_for_status(&base, "my-song", "ready");
+        assert_eq!(separation_runs(&dir), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clears_separation_progress_when_transcription_starts() {
+        let dir = temp_base("progress_reset");
+        let base = dir.join("data");
+        library::init(&base).unwrap();
+        fs::write(library::recording_path(&base), b"RIFF....WAVE").unwrap();
+        let (runner, _stt) = test_runner(&dir);
+        fs::write(dir.join("progress"), b"1").unwrap();
+        fs::write(dir.join("hold"), b"1").unwrap();
+        fs::write(dir.join("hold_ffmpeg"), b"1").unwrap();
+        let state = ConversionState::default();
+
+        convert_recording_with(&base, "My Song", &state, &runner).unwrap();
+        wait_for_progress(&base, "my-song", 40);
+        fs::remove_file(dir.join("hold")).unwrap();
+        for _ in 0..200 {
+            let songs = library::scan_songs(&base).unwrap();
+            if songs[0].status == "converting" && songs[0].progress.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let songs = library::scan_songs(&base).unwrap();
+        assert_eq!(songs[0].status, "converting");
+        assert_eq!(songs[0].progress, None);
+        fs::remove_file(dir.join("hold_ffmpeg")).unwrap();
+        wait_for_status(&base, "my-song", "ready");
         let _ = fs::remove_dir_all(&dir);
     }
 }
