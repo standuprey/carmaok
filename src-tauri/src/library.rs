@@ -15,6 +15,8 @@ pub struct Song {
     pub duration: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
 }
 
 pub fn data_dir() -> Result<PathBuf, String> {
@@ -132,12 +134,17 @@ pub fn scan_songs(base: &Path) -> Result<Vec<Song>, String> {
             .to_string();
         let duration = value.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let error = value.get("error").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let progress = value
+            .get("progress")
+            .and_then(|v| v.as_u64())
+            .map(|v| v.min(100) as u8);
         songs.push(Song {
             id: slug,
             name: name.to_string(),
             status,
             duration,
             error,
+            progress,
         });
     }
     songs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));

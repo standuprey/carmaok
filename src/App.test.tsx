@@ -10,6 +10,7 @@ const fake = vi.hoisted(() => ({
   recording: false,
   startCalls: 0,
   failStop: false,
+  progress: null as number | null,
   finish: null as { status: Song["status"]; error?: string } | null,
   reset() {
     this.songs = [];
@@ -18,6 +19,7 @@ const fake = vi.hoisted(() => ({
     this.recording = false;
     this.startCalls = 0;
     this.failStop = false;
+    this.progress = null;
     this.finish = null;
   },
 }));
@@ -64,9 +66,14 @@ vi.mock("@/lib/backend", () => ({
     if (fake.finish) {
       const { status, error } = fake.finish;
       fake.songs = fake.songs.map((song) =>
-        song.status === "converting" ? { ...song, status, error } : song,
+        song.status === "converting" ? { ...song, status, error, progress: undefined } : song,
       );
       fake.finish = null;
+    }
+    if (fake.progress !== null) {
+      fake.songs = fake.songs.map((song) =>
+        song.status === "converting" ? { ...song, progress: fake.progress ?? undefined } : song,
+      );
     }
     return [...fake.songs];
   }),
@@ -175,11 +182,18 @@ describe("carmaok library", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Convert" }));
 
     expect(await screen.findByText("Converting")).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /record/i })).toBeDisabled();
     expect(screen.getByRole("button", { name: /retry/i })).toBeDisabled();
 
+    fake.progress = 42;
+    expect(await screen.findByText("Converting 42%")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "42");
+
+    fake.progress = null;
     fake.finish = { status: "ready" };
     expect(await screen.findByText("Ready")).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("button", { name: /retry/i })).toBeEnabled());
     expect(screen.getByRole("button", { name: /record/i })).toBeEnabled();
   });

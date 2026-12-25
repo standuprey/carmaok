@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +25,12 @@ if [ -f "$(dirname "$0")/fail" ]; then
 fi
 if [ -f "$(dirname "$0")/missing" ]; then
   exit 0
+fi
+if [ -f "$(dirname "$0")/progress" ]; then
+  printf 'Selected model is a bag of 4 models. You will see that many progress bars per track.\n' >&2
+  for pass in 1 2 3 4; do
+    printf '  0%%| | 0/2\r 50%%|#| 1/2\r100%%|##| 2/2\r' >&2
+  done
 fi
 name=$(basename "$input" .wav)
 target="$out/$model/$name"
@@ -66,6 +74,39 @@ class SeparateTests(unittest.TestCase):
         (self.dir / "missing").write_text("1")
         with self.assertRaisesRegex(SeparationError, "did not produce"):
             separate(self.input, self.output, demucs=str(self.demucs))
+
+    def test_reports_normalized_progress_across_model_passes(self) -> None:
+        (self.dir / "progress").write_text("1")
+        seen: list[int] = []
+        separate(self.input, self.output, demucs=str(self.demucs), progress=seen.append)
+        self.assertEqual(seen, sorted(seen))
+        self.assertEqual(seen[-1], 100)
+        self.assertIn(12, seen)
+        self.assertIn(25, seen)
+        self.assertIn(50, seen)
+        self.assertIn(75, seen)
+
+    def test_cli_reports_progress_lines(self) -> None:
+        (self.dir / "progress").write_text("1")
+        env = os.environ.copy()
+        env["PATH"] = f"{self.dir}:{env.get('PATH', '')}"
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "carmaok_separation",
+                str(self.input),
+                str(self.output),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        lines = [line for line in completed.stdout.splitlines() if line.startswith("PROGRESS ")]
+        self.assertTrue(lines)
+        self.assertEqual(lines[-1], "PROGRESS 100")
 
 
 if __name__ == "__main__":

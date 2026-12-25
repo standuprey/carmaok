@@ -45,7 +45,9 @@ export default function SongRow({ song, converting, onRetry, onRemove, onOpen }:
                   : "bg-secondary text-muted-foreground"
             }`}
           >
-            {STATUS_LABELS[song.status]}
+            {song.status === "converting" && song.progress != null
+              ? `Converting ${song.progress}%`
+              : STATUS_LABELS[song.status]}
           </span>
         </div>
         {song.status === "failed" && song.error ? (
@@ -53,10 +55,22 @@ export default function SongRow({ song, converting, onRetry, onRemove, onOpen }:
         ) : null}
         {ready ? <p className="mt-1 text-xs text-muted-foreground">{formatTime(song.duration)} · Tap to play</p> : null}
       </div>
-      {song.status === "converting" ? (
+      {song.status === "converting" && song.progress == null ? (
         <span className="flex items-center gap-2 text-xs text-muted-foreground">
           <Loader2 className="size-4 animate-spin" /> Working
         </span>
+      ) : null}
+      {song.status === "converting" && song.progress != null ? (
+        <div
+          role="progressbar"
+          aria-label="Conversion progress"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={song.progress}
+          className="h-1.5 w-28 shrink-0 overflow-hidden rounded-full bg-secondary"
+        >
+          <div className="h-full rounded-full bg-primary" style={{ width: `${song.progress}%` }} />
+        </div>
       ) : null}
       {song.status === "failed" ? (
         <SongActions song={song} converting={converting} onRetry={onRetry} onRemove={onRemove} />

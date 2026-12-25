@@ -15,4 +15,4 @@ Run it against a recording and an output folder:
 poetry run python -m carmaok_separation /path/to/original.wav /path/to/song-folder
 ```
 
-Model weights download on the first conversion.
+Model weights download on the first conversion. While demucs runs, the helper prints `PROGRESS <percent>` lines to stdout for the app to display.
