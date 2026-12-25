@@ -10,6 +10,7 @@ const fake = vi.hoisted(() => ({
   recording: false,
   startCalls: 0,
   failStop: false,
+  finish: null as { status: Song["status"]; error?: string } | null,
   reset() {
     this.songs = [];
     this.tempPresent = false;
@@ -17,6 +18,7 @@ const fake = vi.hoisted(() => ({
     this.recording = false;
     this.startCalls = 0;
     this.failStop = false;
+    this.finish = null;
   },
 }));
 
@@ -50,13 +52,33 @@ vi.mock("@/lib/backend", () => ({
       .replace(/^-+|-+$/g, "");
     fake.songs = [
       ...fake.songs,
-      { id: slug, name: trimmed, status: "recorded", duration: 0 },
+      { id: slug, name: trimmed, status: "converting", duration: 0 },
     ];
     fake.tempPresent = false;
     return [...fake.songs];
   }),
   discardRecording: vi.fn(async () => {
     fake.tempPresent = false;
+  }),
+  scanLibrary: vi.fn(async () => {
+    if (fake.finish) {
+      const { status, error } = fake.finish;
+      fake.songs = fake.songs.map((song) =>
+        song.status === "converting" ? { ...song, status, error } : song,
+      );
+      fake.finish = null;
+    }
+    return [...fake.songs];
+  }),
+  retryConversion: vi.fn(async (slug: string) => {
+    fake.songs = fake.songs.map((song) =>
+      song.id === slug ? { ...song, status: "converting", error: undefined } : song,
+    );
+    return [...fake.songs];
+  }),
+  removeSong: vi.fn(async (slug: string) => {
+    fake.songs = fake.songs.filter((song) => song.id !== slug);
+    return [...fake.songs];
   }),
 }));
 
@@ -92,13 +114,16 @@ describe("carmaok library", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Convert" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(screen.getByText("My Song")).toBeInTheDocument();
-    expect(screen.getByText("Recorded")).toBeInTheDocument();
+    expect(screen.getByText("Converting")).toBeInTheDocument();
     expect(fake.tempPresent).toBe(false);
+
+    fake.finish = { status: "ready" };
+    expect(await screen.findByText("Ready")).toBeInTheDocument();
 
     view.unmount();
     renderApp();
     await waitFor(() => expect(screen.getByText("My Song")).toBeInTheDocument());
-    expect(screen.getByText("Recorded")).toBeInTheDocument();
+    expect(screen.getByText("Ready")).toBeInTheDocument();
   });
 
   it("rejects a case-insensitive duplicate name in the open dialog", async () => {
@@ -131,6 +156,72 @@ describe("carmaok library", () => {
     await waitFor(() => expect(fake.startCalls).toBe(0));
     expect(screen.getByRole("button", { name: /record/i })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /stop/i })).not.toBeInTheDocument();
+  });
+
+  it("disables Record and other Retry buttons while a song converts", async () => {
+    fake.songs = [
+      {
+        id: "neon-rain",
+        name: "Neon Rain",
+        status: "failed",
+        duration: 0,
+        error: "Separation failed: htdemucs_ft model not available",
+      },
+    ];
+    renderApp();
+    await waitFor(() => expect(screen.getByText("Neon Rain")).toBeInTheDocument());
+    const dialog = await recordAndStop();
+    fireEvent.change(within(dialog).getByLabelText("Song name"), { target: { value: "My Song" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Convert" }));
+
+    expect(await screen.findByText("Converting")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /record/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /retry/i })).toBeDisabled();
+
+    fake.finish = { status: "ready" };
+    expect(await screen.findByText("Ready")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: /retry/i })).toBeEnabled());
+    expect(screen.getByRole("button", { name: /record/i })).toBeEnabled();
+  });
+
+  it("shows a failed song with its error and retries it to Ready", async () => {
+    fake.songs = [
+      {
+        id: "neon-rain",
+        name: "Neon Rain",
+        status: "failed",
+        duration: 0,
+        error: "Separation failed: htdemucs_ft model not available",
+      },
+    ];
+    renderApp();
+    expect(await screen.findByText("Separation failed: htdemucs_ft model not available")).toBeInTheDocument();
+    const retry = screen.getByRole("button", { name: /retry/i });
+    expect(retry).toBeEnabled();
+    fireEvent.click(retry);
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /record/i })).toBeDisabled());
+    expect(screen.getByText("Converting")).toBeInTheDocument();
+    fake.finish = { status: "ready" };
+    expect(await screen.findByText("Ready")).toBeInTheDocument();
+    expect(screen.queryByText("Separation failed: htdemucs_ft model not available")).not.toBeInTheDocument();
+  });
+
+  it("removes a failed song from the library", async () => {
+    fake.songs = [
+      {
+        id: "neon-rain",
+        name: "Neon Rain",
+        status: "failed",
+        duration: 0,
+        error: "Separation failed: htdemucs_ft model not available",
+      },
+    ];
+    renderApp();
+    await waitFor(() => expect(screen.getByText("Neon Rain")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /remove/i }));
+    await waitFor(() => expect(screen.queryByText("Neon Rain")).not.toBeInTheDocument());
+    expect(screen.getByText("No songs yet")).toBeInTheDocument();
   });
 
   it("keeps the take out of the library and shows an error when carma fails on stop", async () => {

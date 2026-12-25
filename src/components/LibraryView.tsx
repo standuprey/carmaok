@@ -14,6 +14,8 @@ interface LibraryViewProps {
   error: string | null;
   onStartRecording: () => void;
   onStopRecording: () => void;
+  onRetry: (song: Song) => void;
+  onRemove: (song: Song) => void;
   onOpen: (song: Song) => void;
 }
 
@@ -25,6 +27,8 @@ export default function LibraryView({
   error,
   onStartRecording,
   onStopRecording,
+  onRetry,
+  onRemove,
   onOpen,
 }: LibraryViewProps) {
   const [query, setQuery] = useState("");
@@ -87,7 +91,14 @@ export default function LibraryView({
         ) : (
           <div className="flex flex-col gap-2">
             {visibleSongs.map((song) => (
-              <SongRow key={song.id} song={song} onOpen={onOpen} />
+              <SongRow
+                key={song.id}
+                song={song}
+                converting={converting}
+                onRetry={onRetry}
+                onRemove={onRemove}
+                onOpen={onOpen}
+              />
             ))}
           </div>
         )}

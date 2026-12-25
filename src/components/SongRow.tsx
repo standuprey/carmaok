@@ -1,9 +1,13 @@
 import { Loader2 } from "lucide-react";
+import SongActions from "@/components/SongActions";
 import { formatTime } from "@/lib/utils";
 import type { Song } from "@/lib/types";
 
 interface SongRowProps {
   song: Song;
+  converting: boolean;
+  onRetry: (song: Song) => void;
+  onRemove: (song: Song) => void;
   onOpen: (song: Song) => void;
 }
 
@@ -14,7 +18,7 @@ const STATUS_LABELS: Record<Song["status"], string> = {
   recorded: "Recorded",
 };
 
-export default function SongRow({ song, onOpen }: SongRowProps) {
+export default function SongRow({ song, converting, onRetry, onRemove, onOpen }: SongRowProps) {
   const ready = song.status === "ready";
   return (
     <div
@@ -53,6 +57,9 @@ export default function SongRow({ song, onOpen }: SongRowProps) {
         <span className="flex items-center gap-2 text-xs text-muted-foreground">
           <Loader2 className="size-4 animate-spin" /> Working
         </span>
+      ) : null}
+      {song.status === "failed" ? (
+        <SongActions song={song} converting={converting} onRetry={onRetry} onRemove={onRemove} />
       ) : null}
     </div>
   );
