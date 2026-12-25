@@ -1,0 +1,71 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.carma-dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-surface: var(--surface);
+  --color-surface-raised: var(--surface-raised);
+  --color-text-muted: var(--text-muted);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+.carma-dark {
+  color-scheme: dark;
+  --radius: 0.5rem;
+  --background: #121518;
+  --foreground: #e9e5dc;
+  --card: #191d21;
+  --card-foreground: #e9e5dc;
+  --popover: #1f2429;
+  --popover-foreground: #e9e5dc;
+  --primary: #9fbfa9;
+  --primary-foreground: #121518;
+  --secondary: #1f2429;
+  --secondary-foreground: #e9e5dc;
+  --muted: #262c32;
+  --muted-foreground: #939ca4;
+  --accent: #262c32;
+  --accent-foreground: #e9e5dc;
+  --destructive: #e07a5f;
+  --border: #2d343a;
+  --input: #2d343a;
+  --ring: #9fbfa9;
+  --surface: #191d21;
+  --surface-raised: #1f2429;
+  --text-muted: #939ca4;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: var(--background);
+  color: var(--foreground);
+}
