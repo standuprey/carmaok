@@ -56,6 +56,18 @@ describe("carmaok prototype", () => {
     vi.useRealTimers();
   });
 
+  it("filters the library with full text search", () => {
+    renderApp();
+    const search = screen.getByLabelText("Search songs");
+    fireEvent.change(search, { target: { value: "rain" } });
+    expect(screen.getByText("Neon Rain")).toBeInTheDocument();
+    expect(screen.queryByText("Midnight Drive")).not.toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "failed" } });
+    expect(screen.getByText("Neon Rain")).toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "nothing matches" } });
+    expect(screen.getByText("No songs match this search.")).toBeInTheDocument();
+  });
+
   it("removes songs and shows the empty library", () => {
     renderApp();
     while (screen.queryAllByRole("button", { name: /remove/i }).length > 0) {

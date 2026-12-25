@@ -6,7 +6,9 @@ export default function Header() {
       <span className="flex size-7 items-center justify-center overflow-hidden rounded-md">
         <CarmaMark size={28} />
       </span>
-      <span className="text-[17px] font-extralight tracking-[0.08em] text-foreground">carmaok</span>
+      <span className="text-[14px] font-[650] tracking-[0.04em] text-foreground">
+        carma<span className="font-extralight">ok</span>
+      </span>
     </header>
   );
 }

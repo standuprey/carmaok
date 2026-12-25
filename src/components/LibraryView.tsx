@@ -1,6 +1,9 @@
+import { useState } from "react";
+import { Search } from "lucide-react";
 import Header from "@/components/Header";
 import RecordButton from "@/components/RecordButton";
 import SongRow from "@/components/SongRow";
+import { Input } from "@/components/ui/input";
 import type { Song } from "@/lib/types";
 
 interface LibraryViewProps {
@@ -26,6 +29,14 @@ export default function LibraryView({
   onRetry,
   onRemove,
 }: LibraryViewProps) {
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+  const visibleSongs = needle
+    ? songs.filter((song) =>
+        [song.name, song.status, song.error ?? ""].some((value) => value.toLowerCase().includes(needle)),
+      )
+    : songs;
+
   return (
     <div className="min-h-full bg-background text-foreground">
       <Header />
@@ -46,14 +57,30 @@ export default function LibraryView({
         {converting ? (
           <p className="mb-4 text-xs text-muted-foreground">Recording and retries are disabled while a song converts.</p>
         ) : null}
+        {songs.length > 0 ? (
+          <div className="relative mb-4">
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              aria-label="Search songs"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Search songs"
+              className="pl-9"
+            />
+          </div>
+        ) : null}
         {songs.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border bg-card/50 px-6 py-16 text-center">
             <p className="text-base font-medium">No songs yet</p>
             <p className="mt-1 text-sm text-muted-foreground">Press Record to capture your first take.</p>
           </div>
+        ) : visibleSongs.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center">
+            <p className="text-sm text-muted-foreground">No songs match this search.</p>
+          </div>
         ) : (
           <div className="flex flex-col gap-2">
-            {songs.map((song) => (
+            {visibleSongs.map((song) => (
               <SongRow
                 key={song.id}
                 song={song}
