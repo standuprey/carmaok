@@ -2,17 +2,31 @@ import FullscreenView from "@/components/FullscreenView";
 import LibraryView from "@/components/LibraryView";
 import PlayerView from "@/components/PlayerView";
 import StopDialog from "@/components/StopDialog";
+import { usePlayer } from "@/components/usePlayer";
 import { useLibrary } from "@/lib/useLibrary";
+import type { Song } from "@/lib/types";
 
 export default function App() {
   const state = useLibrary();
+  const player = usePlayer(state.selectedSong);
 
-  if (state.fullscreen && state.selectedSong) {
+  const openPlayer = (song: Song) => {
+    player.reset();
+    state.openPlayer(song);
+  };
+
+  const backToLibrary = () => {
+    player.reset();
+    state.backToLibrary();
+  };
+
+  if (player.fullscreen && state.selectedSong) {
     return (
       <FullscreenView
-        position={state.position}
-        onTogglePlay={state.togglePlay}
-        onExit={() => state.setFullscreen(false)}
+        cues={player.cues}
+        position={player.position}
+        onTogglePlay={player.togglePlay}
+        onExit={player.exitFullscreen}
       />
     );
   }
@@ -22,12 +36,14 @@ export default function App() {
       {state.view === "player" && state.selectedSong ? (
         <PlayerView
           song={state.selectedSong}
-          playing={state.playing}
-          position={state.position}
-          onBack={state.backToLibrary}
-          onTogglePlay={state.togglePlay}
-          onSeek={state.setPosition}
-          onFullscreen={() => state.setFullscreen(true)}
+          playing={player.playing}
+          position={player.position}
+          duration={player.duration}
+          error={player.error}
+          onBack={backToLibrary}
+          onTogglePlay={player.toggleFromPlayer}
+          onSeek={player.seek}
+          onFullscreen={player.enterFullscreen}
         />
       ) : (
         <LibraryView
@@ -40,7 +56,7 @@ export default function App() {
           onStopRecording={state.stopRecording}
           onRetry={state.retrySong}
           onRemove={state.removeSong}
-          onOpen={state.openPlayer}
+          onOpen={openPlayer}
         />
       )}
       <StopDialog
