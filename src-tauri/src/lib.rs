@@ -7,7 +7,18 @@ mod transcribe;
 use capture::AppState;
 use convert::ConversionState;
 use library::Song;
+use std::path::Path;
 use tauri::State;
+
+fn read_subtitles_at(base: &Path, slug: &str) -> Result<String, String> {
+    let path = store::subtitles_path(base, slug)?;
+    std::fs::read_to_string(&path).map_err(|e| format!("Could not load subtitles: {e}"))
+}
+
+fn read_instrumental_at(base: &Path, slug: &str) -> Result<Vec<u8>, String> {
+    let path = store::song_dir(base, slug)?.join("instrumental.wav");
+    std::fs::read(&path).map_err(|e| format!("Could not load instrumental: {e}"))
+}
 
 #[tauri::command]
 fn init_app() -> Result<Vec<Song>, String> {
@@ -70,6 +81,18 @@ fn discard_recording() -> Result<(), String> {
     capture::discard_recording(&base)
 }
 
+#[tauri::command]
+fn song_subtitles(slug: String) -> Result<String, String> {
+    let base = library::data_dir()?;
+    read_subtitles_at(&base, &slug)
+}
+
+#[tauri::command]
+fn song_instrumental(slug: String) -> Result<tauri::ipc::Response, String> {
+    let base = library::data_dir()?;
+    read_instrumental_at(&base, &slug).map(tauri::ipc::Response::new)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -86,8 +109,35 @@ pub fn run() {
             convert_recording,
             retry_conversion,
             remove_song,
-            discard_recording
+            discard_recording,
+            song_subtitles,
+            song_instrumental
         ])
         .run(tauri::generate_context!())
         .expect("error while running carmaok");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn reads_song_subtitles_and_instrumental_without_leaving_the_song_folder() {
+        let base = std::env::temp_dir().join(format!("carmaok_assets_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("songs/my-song");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("subtitles.srt"), "1\n00:00:00,000 --> 00:00:01,000\nHi\n").unwrap();
+        fs::write(dir.join("instrumental.wav"), b"RIFF-data").unwrap();
+
+        assert_eq!(
+            read_subtitles_at(&base, "my-song").unwrap(),
+            "1\n00:00:00,000 --> 00:00:01,000\nHi\n"
+        );
+        assert_eq!(read_instrumental_at(&base, "my-song").unwrap(), b"RIFF-data");
+        assert!(read_subtitles_at(&base, "../escape").is_err());
+        assert!(read_instrumental_at(&base, "missing").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
 }

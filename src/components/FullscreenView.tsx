@@ -1,15 +1,16 @@
 import { useEffect } from "react";
-import { activeCue } from "@/lib/cues";
-import { mockCues } from "@/data/mock";
+import { activeCue } from "@/lib/srt";
+import type { Cue } from "@/lib/types";
 
 interface FullscreenViewProps {
+  cues: Cue[];
   position: number;
   onTogglePlay: () => void;
   onExit: () => void;
 }
 
-export default function FullscreenView({ position, onTogglePlay, onExit }: FullscreenViewProps) {
-  const cue = activeCue(mockCues, position);
+export default function FullscreenView({ cues, position, onTogglePlay, onExit }: FullscreenViewProps) {
+  const cue = activeCue(cues, position);
 
   useEffect(() => {
     const handleKey = (event: KeyboardEvent) => {

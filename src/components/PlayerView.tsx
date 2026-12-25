@@ -8,6 +8,8 @@ interface PlayerViewProps {
   song: Song;
   playing: boolean;
   position: number;
+  duration: number;
+  error?: string | null;
   onBack: () => void;
   onTogglePlay: () => void;
   onSeek: (position: number) => void;
@@ -18,6 +20,8 @@ export default function PlayerView({
   song,
   playing,
   position,
+  duration,
+  error,
   onBack,
   onTogglePlay,
   onSeek,
@@ -34,12 +38,20 @@ export default function PlayerView({
           <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground">Now playing</p>
           <h1 className="mt-2 text-3xl font-semibold tracking-tight">{song.name}</h1>
         </div>
+        {error ? (
+          <div
+            role="alert"
+            className="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+          >
+            {error}
+          </div>
+        ) : null}
         <div className="rounded-xl border border-border bg-card p-6">
           <input
             type="range"
             aria-label="Seek"
             min={0}
-            max={song.duration}
+            max={duration || song.duration}
             step={0.1}
             value={position}
             onChange={(event) => onSeek(Number(event.target.value))}
@@ -47,7 +59,7 @@ export default function PlayerView({
           />
           <div className="mt-2 flex justify-between font-mono text-xs tabular-nums text-muted-foreground">
             <span>{formatTime(position)}</span>
-            <span>{formatTime(song.duration)}</span>
+            <span>{formatTime(duration || song.duration)}</span>
           </div>
           <div className="mt-5 flex items-center justify-between">
             <Button size="icon" variant="default" aria-label={playing ? "Pause" : "Play"} onClick={onTogglePlay}>

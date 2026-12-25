@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import type { Song } from "@/lib/types";
 
@@ -23,6 +23,45 @@ const fake = vi.hoisted(() => ({
     this.finish = null;
   },
 }));
+
+const fakePlayer = vi.hoisted(() => ({
+  subtitles: "",
+  audio: new Uint8Array([1, 2, 3, 4]).buffer,
+  reset() {
+    this.subtitles = "";
+    this.audio = new Uint8Array([1, 2, 3, 4]).buffer;
+  },
+}));
+
+vi.mock("@/components/playerBackend", () => ({
+  loadSubtitles: vi.fn(async () => fakePlayer.subtitles),
+  loadInstrumental: vi.fn(async () => fakePlayer.audio),
+}));
+
+class FakeAudio extends EventTarget {
+  src: string;
+  currentTime = 0;
+  duration = 30;
+  paused = true;
+  plays = 0;
+  pauses = 0;
+  constructor(src = "") {
+    super();
+    this.src = src;
+    audios.push(this);
+  }
+  play() {
+    this.paused = false;
+    this.plays += 1;
+    return Promise.resolve();
+  }
+  pause() {
+    this.paused = true;
+    this.pauses += 1;
+  }
+}
+
+const audios: FakeAudio[] = [];
 
 vi.mock("@/lib/backend", () => ({
   initApp: vi.fn(async () => [...fake.songs]),
@@ -106,7 +145,17 @@ async function recordAndStop() {
 }
 
 describe("carmaok library", () => {
-  beforeEach(() => fake.reset());
+  beforeEach(() => {
+    fake.reset();
+    fakePlayer.reset();
+    audios.length = 0;
+    vi.stubGlobal("Audio", FakeAudio);
+    URL.createObjectURL = vi.fn(() => "blob:fake-audio");
+    URL.revokeObjectURL = vi.fn();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
 
   it("records a take, validates names, converts it and keeps it after restart", async () => {
     const view = renderApp();
@@ -236,6 +285,87 @@ describe("carmaok library", () => {
     fireEvent.click(screen.getByRole("button", { name: /remove/i }));
     await waitFor(() => expect(screen.queryByText("Neon Rain")).not.toBeInTheDocument());
     expect(screen.getByText("No songs yet")).toBeInTheDocument();
+  });
+
+  it("plays a ready song in fullscreen with synced cues and space/escape controls", async () => {
+    fakePlayer.subtitles = `1
+00:00:01,000 --> 00:00:03,000
+Hello
+
+2
+00:00:04,000 --> 00:00:06,000
+World
+`;
+    fake.songs = [{ id: "neon-rain", name: "Neon Rain", status: "ready", duration: 30 }];
+    renderApp();
+    fireEvent.click(await screen.findByRole("button", { name: "Open Neon Rain" }));
+    expect(await screen.findByRole("heading", { name: "Neon Rain" })).toBeInTheDocument();
+    await waitFor(() => expect(audios).toHaveLength(1));
+    const audio = audios[0];
+
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    const fullscreen = await screen.findByTestId("fullscreen");
+    expect(audio.paused).toBe(false);
+    expect(within(fullscreen).queryByText("Hello")).not.toBeInTheDocument();
+
+    act(() => {
+      audio.currentTime = 1.5;
+      audio.dispatchEvent(new Event("timeupdate"));
+    });
+    expect(within(fullscreen).getByText("Hello")).toBeInTheDocument();
+
+    act(() => {
+      audio.currentTime = 3.5;
+      audio.dispatchEvent(new Event("timeupdate"));
+    });
+    expect(within(fullscreen).queryByText("Hello")).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: " " });
+    expect(audio.paused).toBe(true);
+    fireEvent.keyDown(window, { key: " " });
+    expect(audio.paused).toBe(false);
+
+    act(() => {
+      audio.currentTime = 4.2;
+      audio.dispatchEvent(new Event("timeupdate"));
+    });
+    expect(within(fullscreen).getByText("World")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("fullscreen")).not.toBeInTheDocument();
+    expect(audio.paused).toBe(false);
+    expect(screen.getByLabelText("Seek")).toHaveValue("4.2");
+  });
+
+  it("seeks to a new position and shows blank between cues", async () => {
+    fakePlayer.subtitles = `1
+00:00:01,000 --> 00:00:03,000
+Hello
+
+2
+00:00:04,000 --> 00:00:06,000
+World
+`;
+    fake.songs = [{ id: "neon-rain", name: "Neon Rain", status: "ready", duration: 30 }];
+    renderApp();
+    fireEvent.click(await screen.findByRole("button", { name: "Open Neon Rain" }));
+    await waitFor(() => expect(audios).toHaveLength(1));
+    const audio = audios[0];
+
+    fireEvent.change(screen.getByLabelText("Seek"), { target: { value: "1.5" } });
+    expect(audio.currentTime).toBe(1.5);
+    fireEvent.click(screen.getByRole("button", { name: /full screen/i }));
+    expect(within(screen.getByTestId("fullscreen")).getByText("Hello")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.change(screen.getByLabelText("Seek"), { target: { value: "3.5" } });
+    fireEvent.click(screen.getByRole("button", { name: /full screen/i }));
+    expect(within(screen.getByTestId("fullscreen")).queryByText("Hello")).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.change(screen.getByLabelText("Seek"), { target: { value: "4.5" } });
+    fireEvent.click(screen.getByRole("button", { name: /full screen/i }));
+    expect(within(screen.getByTestId("fullscreen")).getByText("World")).toBeInTheDocument();
   });
 
   it("keeps the take out of the library and shows an error when carma fails on stop", async () => {
