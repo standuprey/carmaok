@@ -1,0 +1,469 @@
+use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use crate::library::{self, Song};
+use crate::store;
+
+const INTERRUPTED_ERROR: &str =
+    "Conversion interrupted: the app closed before separation finished";
+
+#[derive(Clone)]
+pub struct SeparationRunner {
+    pub poetry: PathBuf,
+    pub separation_dir: PathBuf,
+}
+
+impl SeparationRunner {
+    pub fn from_env() -> Self {
+        let separation_dir = std::env::var("CARMAOK_SEPARATION_DIR")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../separation"));
+        Self {
+            poetry: PathBuf::from("poetry"),
+            separation_dir,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ConversionState {
+    running: Arc<Mutex<bool>>,
+}
+
+pub fn recover_interrupted(base: &Path) -> Result<(), String> {
+    for song in library::scan_songs(base)? {
+        if song.status == "converting" {
+            store::set_status(base, &song.id, "failed", Some(INTERRUPTED_ERROR))?;
+        }
+    }
+    Ok(())
+}
+
+fn lock_idle(state: &ConversionState) -> Result<std::sync::MutexGuard<'_, bool>, String> {
+    let guard = state
+        .running
+        .lock()
+        .map_err(|_| "Conversion state is unavailable".to_string())?;
+    if *guard {
+        return Err("A conversion is already in progress".to_string());
+    }
+    Ok(guard)
+}
+
+fn spawn_conversion(base: &Path, slug: &str, state: &ConversionState, runner: SeparationRunner) {
+    let slot = state.running.clone();
+    let worker_slot = slot.clone();
+    let base_buf = base.to_path_buf();
+    let slug_buf = slug.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("separation".to_string())
+        .spawn(move || {
+            let result = separate(&runner, &base_buf, &slug_buf);
+            let update = match result {
+                Ok(()) => store::set_status(&base_buf, &slug_buf, "ready", None),
+                Err(detail) => store::set_status(
+                    &base_buf,
+                    &slug_buf,
+                    "failed",
+                    Some(&format!("Separation failed: {detail}")),
+                ),
+            };
+            let _ = update;
+            if let Ok(mut running) = worker_slot.lock() {
+                *running = false;
+            }
+        });
+    if let Err(err) = spawned {
+        if let Ok(mut running) = slot.lock() {
+            *running = false;
+        }
+        let _ = store::set_status(
+            base,
+            slug,
+            "failed",
+            Some(&format!("Separation failed: could not start worker: {err}")),
+        );
+    }
+}
+
+fn parse_progress_line(line: &str) -> Option<u8> {
+    let value = line.strip_prefix("PROGRESS ")?.trim().parse::<u8>().ok()?;
+    Some(value.min(100))
+}
+
+fn separate(runner: &SeparationRunner, base: &Path, slug: &str) -> Result<(), String> {
+    let original = store::original_path(base, slug)?;
+    let song_dir = base.join("songs").join(slug);
+    let mut child = Command::new(&runner.poetry)
+        .arg("run")
+        .arg("python")
+        .arg("-m")
+        .arg("carmaok_separation")
+        .arg(&original)
+        .arg(&song_dir)
+        .current_dir(&runner.separation_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                "Poetry was not found on PATH or the separation helper folder is missing."
+                    .to_string()
+            } else {
+                format!("could not run the separation helper: {err}")
+            }
+        })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "could not read separation helper output".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "could not read separation helper errors".to_string())?;
+    let stderr_handle = std::thread::spawn(move || {
+        let mut text = String::new();
+        let mut reader = BufReader::new(stderr);
+        let _ = reader.read_to_string(&mut text);
+        text
+    });
+    for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        if let Some(percent) = parse_progress_line(&line) {
+            let _ = store::set_progress(base, slug, percent);
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|err| format!("could not wait for the separation helper: {err}"))?;
+    let stderr = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        let last_line = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_string());
+        return Err(match last_line {
+            Some(line) => line,
+            None => match status.code() {
+                Some(code) => format!("separation helper exited with code {code}"),
+                None => "separation helper was interrupted".to_string(),
+            },
+        });
+    }
+    for name in ["vocals.wav", "instrumental.wav"] {
+        if !song_dir.join(name).exists() {
+            return Err(format!("separation helper did not write {name}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn convert_recording(
+    base: &Path,
+    name: &str,
+    state: &ConversionState,
+) -> Result<Vec<Song>, String> {
+    convert_recording_with(base, name, state, &SeparationRunner::from_env())
+}
+
+pub fn convert_recording_with(
+    base: &Path,
+    name: &str,
+    state: &ConversionState,
+    runner: &SeparationRunner,
+) -> Result<Vec<Song>, String> {
+    let mut guard = lock_idle(state)?;
+    let songs = library::convert(base, name)?;
+    let trimmed = name.trim();
+    let slug = songs
+        .iter()
+        .find(|song| song.name.eq_ignore_ascii_case(trimmed))
+        .map(|song| song.id.clone())
+        .ok_or_else(|| "Could not find the saved song".to_string())?;
+    store::set_status(base, &slug, "converting", None)?;
+    *guard = true;
+    drop(guard);
+    spawn_conversion(base, &slug, state, runner.clone());
+    library::scan_songs(base)
+}
+
+pub fn retry_conversion(
+    base: &Path,
+    slug: &str,
+    state: &ConversionState,
+) -> Result<Vec<Song>, String> {
+    retry_conversion_with(base, slug, state, &SeparationRunner::from_env())
+}
+
+pub fn retry_conversion_with(
+    base: &Path,
+    slug: &str,
+    state: &ConversionState,
+    runner: &SeparationRunner,
+) -> Result<Vec<Song>, String> {
+    let mut guard = lock_idle(state)?;
+    let songs = library::scan_songs(base)?;
+    let song = songs
+        .into_iter()
+        .find(|song| song.id == slug)
+        .ok_or_else(|| "Song not found".to_string())?;
+    if song.status != "failed" {
+        return Err("Only failed songs can be retried".to_string());
+    }
+    if !store::original_path(base, slug)?.exists() {
+        return Err("The original recording is missing".to_string());
+    }
+    store::set_status(base, slug, "converting", None)?;
+    *guard = true;
+    drop(guard);
+    spawn_conversion(base, slug, state, runner.clone());
+    library::scan_songs(base)
+}
+
+pub fn remove_song(
+    base: &Path,
+    slug: &str,
+    _state: &ConversionState,
+) -> Result<Vec<Song>, String> {
+    let songs = library::scan_songs(base)?;
+    let song = songs
+        .iter()
+        .find(|song| song.id == slug)
+        .ok_or_else(|| "Song not found".to_string())?;
+    if song.status == "converting" {
+        return Err("Cannot remove a song while it is converting".to_string());
+    }
+    store::remove_song(base, slug)?;
+    library::scan_songs(base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library;
+    use crate::store;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn temp_base(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "carmaok_convert_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_runner(dir: &Path) -> SeparationRunner {
+        let script = dir.join("poetry");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ -f "$dir/fail" ]; then
+  printf 'htdemucs_ft model not available' >&2
+  exit 1
+fi
+if [ -f "$dir/progress" ]; then
+  printf 'PROGRESS 40\n'
+fi
+if [ -f "$dir/hold" ]; then
+  while [ -f "$dir/hold" ]; do sleep 0.02; done
+fi
+if [ -f "$dir/missing" ]; then
+  exit 0
+fi
+printf 'vocals' > "$6/vocals.wav"
+printf 'instrumental' > "$6/instrumental.wav"
+exit 0
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        SeparationRunner {
+            poetry: script,
+            separation_dir: dir.to_path_buf(),
+        }
+    }
+
+    fn wait_for_status(base: &Path, slug: &str, expected: &str) -> Song {
+        for _ in 0..200 {
+            let songs = library::scan_songs(base).unwrap();
+            if let Some(song) = songs.into_iter().find(|song| song.id == slug) {
+                if song.status == expected {
+                    return song;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!(
+            "timed out waiting for {slug} to become {expected}: {:?}",
+            library::scan_songs(base).unwrap()
+        );
+    }
+
+    fn wait_for_progress(base: &Path, slug: &str, expected: u8) -> Song {
+        for _ in 0..200 {
+            let songs = library::scan_songs(base).unwrap();
+            if let Some(song) = songs
+                .into_iter()
+                .find(|song| song.id == slug && song.progress == Some(expected))
+            {
+                return song;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!(
+            "timed out waiting for {slug} progress {expected}: {:?}",
+            library::scan_songs(base).unwrap()
+        );
+    }
+
+    #[test]
+    fn separates_recording_into_ready_with_original_and_stems() {
+        let dir = temp_base("ready");
+        let base = dir.join("data");
+        library::init(&base).unwrap();
+        fs::write(library::recording_path(&base), b"RIFF....WAVE").unwrap();
+        let runner = fake_runner(&dir);
+        fs::write(dir.join("hold"), b"1").unwrap();
+        fs::write(dir.join("progress"), b"1").unwrap();
+        let state = ConversionState::default();
+
+        assert_eq!(
+            convert_recording_with(&base, "  ", &state, &runner).unwrap_err(),
+            "Song name is required"
+        );
+        let songs = convert_recording_with(&base, "My Song", &state, &runner).unwrap();
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].status, "converting");
+        let working = wait_for_progress(&base, "my-song", 40);
+        assert_eq!(working.status, "converting");
+        assert!(convert_recording_with(&base, "Other Song", &state, &runner)
+            .unwrap_err()
+            .contains("already in progress"));
+        assert!(retry_conversion_with(&base, "my-song", &state, &runner).is_err());
+
+        fs::remove_file(dir.join("hold")).unwrap();
+        wait_for_status(&base, "my-song", "ready");
+        let songs = library::scan_songs(&base).unwrap();
+        assert_eq!(songs[0].status, "ready");
+        assert_eq!(songs[0].error, None);
+        assert_eq!(songs[0].progress, None);
+        assert_eq!(
+            fs::read(base.join("songs/my-song/original.wav")).unwrap(),
+            b"RIFF....WAVE"
+        );
+        assert_eq!(
+            fs::read(base.join("songs/my-song/vocals.wav")).unwrap(),
+            b"vocals"
+        );
+        assert_eq!(
+            fs::read(base.join("songs/my-song/instrumental.wav")).unwrap(),
+            b"instrumental"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_original_and_retries_after_separation_failure() {
+        let dir = temp_base("failed");
+        let base = dir.join("data");
+        library::init(&base).unwrap();
+        fs::write(library::recording_path(&base), b"RIFF....WAVE").unwrap();
+        let runner = fake_runner(&dir);
+        fs::write(dir.join("fail"), b"1").unwrap();
+        let state = ConversionState::default();
+
+        convert_recording_with(&base, "My Song", &state, &runner).unwrap();
+        let failed = wait_for_status(&base, "my-song", "failed");
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("Separation failed: htdemucs_ft model not available")
+        );
+        assert_eq!(
+            fs::read(base.join("songs/my-song/original.wav")).unwrap(),
+            b"RIFF....WAVE"
+        );
+        assert!(!base.join("songs/my-song/vocals.wav").exists());
+
+        fs::remove_file(dir.join("fail")).unwrap();
+        let retried = retry_conversion_with(&base, "my-song", &state, &runner).unwrap();
+        assert_eq!(retried[0].status, "converting");
+        let ready = wait_for_status(&base, "my-song", "ready");
+        assert_eq!(ready.error, None);
+        assert!(base.join("songs/my-song/vocals.wav").exists());
+        assert!(base.join("songs/my-song/instrumental.wav").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reports_missing_outputs_and_removes_song_folder() {
+        let dir = temp_base("remove");
+        let base = dir.join("data");
+        library::init(&base).unwrap();
+        fs::write(library::recording_path(&base), b"RIFF....WAVE").unwrap();
+        let runner = fake_runner(&dir);
+        fs::write(dir.join("missing"), b"1").unwrap();
+        let state = ConversionState::default();
+
+        convert_recording_with(&base, "Neon Rain", &state, &runner).unwrap();
+        let failed = wait_for_status(&base, "neon-rain", "failed");
+        assert!(failed
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("did not write"));
+        assert!(base.join("songs/neon-rain/original.wav").exists());
+
+        let songs = remove_song(&base, "neon-rain", &state).unwrap();
+        assert!(songs.is_empty());
+        assert!(!base.join("songs/neon-rain").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marks_converting_song_failed_on_start_and_allows_retry() {
+        let dir = temp_base("interrupted");
+        let base = dir.join("data");
+        library::init(&base).unwrap();
+        fs::write(library::recording_path(&base), b"RIFF....WAVE").unwrap();
+        library::convert(&base, "Long Take").unwrap();
+        store::set_status(&base, "long-take", "converting", None).unwrap();
+
+        recover_interrupted(&base).unwrap();
+        let songs = library::scan_songs(&base).unwrap();
+        assert_eq!(songs[0].status, "failed");
+        assert!(songs[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("interrupted"));
+        assert_eq!(
+            fs::read(base.join("songs/long-take/original.wav")).unwrap(),
+            b"RIFF....WAVE"
+        );
+
+        let runner = fake_runner(&dir);
+        let state = ConversionState::default();
+        retry_conversion_with(&base, "long-take", &state, &runner).unwrap();
+        wait_for_status(&base, "long-take", "ready");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

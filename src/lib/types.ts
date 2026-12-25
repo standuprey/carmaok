@@ -6,6 +6,7 @@ export interface Song {
   status: SongStatus;
   duration: number;
   error?: string;
+  progress?: number;
 }
 
 export interface Cue {

@@ -4,6 +4,9 @@ import {
   convertRecording,
   discardRecording,
   initApp,
+  removeSong as removeSongBackend,
+  retryConversion,
+  scanLibrary,
   startRecording as startRecordingBackend,
   stopRecording as stopRecordingBackend,
 } from "@/lib/backend";
@@ -51,6 +54,24 @@ export function useLibrary() {
     const timer = window.setInterval(() => setElapsed((value) => value + 1), 1000);
     return () => window.clearInterval(timer);
   }, [recording]);
+
+  useEffect(() => {
+    if (!converting) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      scanLibrary()
+        .then((loaded) => {
+          if (!cancelled && mounted.current) setSongs(loaded);
+        })
+        .catch((err) => {
+          if (!cancelled && mounted.current) setError(message(err));
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [converting]);
 
   useEffect(() => {
     if (!playing) return;
@@ -114,6 +135,24 @@ export function useLibrary() {
     setElapsed(0);
   }, []);
 
+  const retrySong = useCallback(async (song: Song) => {
+    setError(null);
+    try {
+      setSongs(await retryConversion(song.id));
+    } catch (err) {
+      setError(message(err));
+    }
+  }, []);
+
+  const removeSong = useCallback(async (song: Song) => {
+    setError(null);
+    try {
+      setSongs(await removeSongBackend(song.id));
+    } catch (err) {
+      setError(message(err));
+    }
+  }, []);
+
   const openPlayer = (song: Song) => {
     if (song.status !== "ready") return;
     setSelectedId(song.id);
@@ -155,6 +194,8 @@ export function useLibrary() {
     stopRecording,
     convert,
     discard,
+    retrySong,
+    removeSong,
     openPlayer,
     backToLibrary,
     togglePlay,

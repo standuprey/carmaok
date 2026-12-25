@@ -1,14 +1,19 @@
 mod capture;
+mod convert;
 mod library;
+mod store;
 
 use capture::AppState;
+use convert::ConversionState;
 use library::Song;
 use tauri::State;
 
 #[tauri::command]
 fn init_app() -> Result<Vec<Song>, String> {
     let base = library::data_dir()?;
-    library::init(&base)
+    library::init(&base)?;
+    convert::recover_interrupted(&base)?;
+    library::scan_songs(&base)
 }
 
 #[tauri::command]
@@ -35,9 +40,27 @@ fn stop_recording(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn convert_recording(name: String) -> Result<Vec<Song>, String> {
+fn convert_recording(
+    name: String,
+    state: State<'_, ConversionState>,
+) -> Result<Vec<Song>, String> {
     let base = library::data_dir()?;
-    capture::convert_recording(&base, &name)
+    convert::convert_recording(&base, &name, &state)
+}
+
+#[tauri::command]
+fn retry_conversion(
+    slug: String,
+    state: State<'_, ConversionState>,
+) -> Result<Vec<Song>, String> {
+    let base = library::data_dir()?;
+    convert::retry_conversion(&base, &slug, &state)
+}
+
+#[tauri::command]
+fn remove_song(slug: String, state: State<'_, ConversionState>) -> Result<Vec<Song>, String> {
+    let base = library::data_dir()?;
+    convert::remove_song(&base, &slug, &state)
 }
 
 #[tauri::command]
@@ -52,6 +75,7 @@ pub fn run() {
         .manage(AppState {
             child: std::sync::Mutex::new(None),
         })
+        .manage(ConversionState::default())
         .invoke_handler(tauri::generate_handler![
             init_app,
             scan_library,
@@ -59,6 +83,8 @@ pub fn run() {
             start_recording,
             stop_recording,
             convert_recording,
+            retry_conversion,
+            remove_song,
             discard_recording
         ])
         .run(tauri::generate_context!())

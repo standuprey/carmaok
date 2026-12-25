@@ -38,6 +38,8 @@ export default function App() {
           error={state.error}
           onStartRecording={state.startRecording}
           onStopRecording={state.stopRecording}
+          onRetry={state.retrySong}
+          onRemove={state.removeSong}
           onOpen={state.openPlayer}
         />
       )}
