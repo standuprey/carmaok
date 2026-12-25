@@ -1,4 +1,4 @@
-export type SongStatus = "ready" | "converting" | "failed";
+export type SongStatus = "ready" | "converting" | "failed" | "recorded";
 
 export interface Song {
   id: string;

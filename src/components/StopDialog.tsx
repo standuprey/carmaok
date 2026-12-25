@@ -6,21 +6,26 @@ import { Input } from "@/components/ui/input";
 interface StopDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onConvert: (name: string) => string | null;
+  onConvert: (name: string) => Promise<string | null>;
   onDiscard: () => void;
 }
 
 export default function StopDialog({ open, onOpenChange, onConvert, onDiscard }: StopDialogProps) {
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
   const reset = () => {
     setName("");
     setError(null);
+    setBusy(false);
   };
 
-  const handleConvert = () => {
-    const result = onConvert(name);
+  const handleConvert = async () => {
+    if (busy) return;
+    setBusy(true);
+    const result = await onConvert(name);
+    setBusy(false);
     if (result) {
       setError(result);
       return;
@@ -45,7 +50,7 @@ export default function StopDialog({ open, onOpenChange, onConvert, onDiscard }:
     >
       <DialogContent>
         <DialogTitle>Save this take?</DialogTitle>
-        <DialogDescription>Name the song, convert it to stems, or discard the recording.</DialogDescription>
+        <DialogDescription>Name the song to keep the recording, or discard it.</DialogDescription>
         <div className="mt-5 flex flex-col gap-2">
           <label htmlFor="song-name" className="text-sm font-medium">
             Song name
@@ -60,7 +65,7 @@ export default function StopDialog({ open, onOpenChange, onConvert, onDiscard }:
               if (error) setError(null);
             }}
             onKeyDown={(event) => {
-              if (event.key === "Enter") handleConvert();
+              if (event.key === "Enter") void handleConvert();
             }}
             placeholder="My Song"
           />
@@ -70,7 +75,9 @@ export default function StopDialog({ open, onOpenChange, onConvert, onDiscard }:
           <Button variant="ghost" onClick={handleDiscard}>
             Discard
           </Button>
-          <Button onClick={handleConvert}>Convert</Button>
+          <Button disabled={busy} onClick={() => void handleConvert()}>
+            Convert
+          </Button>
         </div>
       </DialogContent>
     </Dialog>

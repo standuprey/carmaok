@@ -2,10 +2,10 @@ import FullscreenView from "@/components/FullscreenView";
 import LibraryView from "@/components/LibraryView";
 import PlayerView from "@/components/PlayerView";
 import StopDialog from "@/components/StopDialog";
-import { useMockLibrary } from "@/lib/useMockLibrary";
+import { useLibrary } from "@/lib/useLibrary";
 
 export default function App() {
-  const state = useMockLibrary();
+  const state = useLibrary();
 
   if (state.fullscreen && state.selectedSong) {
     return (
@@ -35,11 +35,10 @@ export default function App() {
           converting={state.converting}
           recording={state.recording}
           elapsed={state.elapsed}
+          error={state.error}
           onStartRecording={state.startRecording}
           onStopRecording={state.stopRecording}
           onOpen={state.openPlayer}
-          onRetry={state.retry}
-          onRemove={state.remove}
         />
       )}
       <StopDialog

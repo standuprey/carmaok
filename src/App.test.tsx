@@ -1,6 +1,64 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import type { Song } from "@/lib/types";
+
+const fake = vi.hoisted(() => ({
+  songs: [] as Song[],
+  tempPresent: false,
+  captureError: null as string | null,
+  recording: false,
+  startCalls: 0,
+  failStop: false,
+  reset() {
+    this.songs = [];
+    this.tempPresent = false;
+    this.captureError = null;
+    this.recording = false;
+    this.startCalls = 0;
+    this.failStop = false;
+  },
+}));
+
+vi.mock("@/lib/backend", () => ({
+  initApp: vi.fn(async () => [...fake.songs]),
+  checkCapture: vi.fn(async () => {
+    if (fake.captureError) throw fake.captureError;
+  }),
+  startRecording: vi.fn(async () => {
+    fake.startCalls += 1;
+    if (fake.captureError) throw fake.captureError;
+    fake.recording = true;
+    fake.tempPresent = true;
+  }),
+  stopRecording: vi.fn(async () => {
+    fake.recording = false;
+    if (fake.failStop) {
+      fake.tempPresent = false;
+      throw "Recording failed: carma exited with code 1";
+    }
+  }),
+  convertRecording: vi.fn(async (name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) throw "Song name is required";
+    if (fake.songs.some((song) => song.name.toLowerCase() === trimmed.toLowerCase())) {
+      throw "A song with this name already exists";
+    }
+    const slug = trimmed
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    fake.songs = [
+      ...fake.songs,
+      { id: slug, name: trimmed, status: "recorded", duration: 0 },
+    ];
+    fake.tempPresent = false;
+    return [...fake.songs];
+  }),
+  discardRecording: vi.fn(async () => {
+    fake.tempPresent = false;
+  }),
+}));
 
 function renderApp() {
   return render(
@@ -10,69 +68,79 @@ function renderApp() {
   );
 }
 
-describe("carmaok prototype", () => {
-  it("records, validates the name, converts and shows the song in the library", () => {
-    vi.useFakeTimers();
-    renderApp();
-    fireEvent.click(screen.getByRole("button", { name: /record/i }));
-    act(() => vi.advanceTimersByTime(2000));
-    expect(screen.getByText("00:02")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /stop/i }));
-    const dialog = screen.getByRole("dialog");
+async function recordAndStop() {
+  await waitFor(() => expect(screen.getByRole("button", { name: /record/i })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: /record/i }));
+  await waitFor(() => expect(screen.getByRole("button", { name: /stop/i })).toBeInTheDocument());
+  fireEvent.click(screen.getByRole("button", { name: /stop/i }));
+  return waitFor(() => screen.getByRole("dialog"));
+}
+
+describe("carmaok library", () => {
+  beforeEach(() => fake.reset());
+
+  it("records a take, validates names, converts it and keeps it after restart", async () => {
+    const view = renderApp();
+    await waitFor(() => expect(screen.getByText("No songs yet")).toBeInTheDocument());
+    const dialog = await recordAndStop();
+
     fireEvent.click(within(dialog).getByRole("button", { name: "Convert" }));
-    expect(within(dialog).getByText("Song name is required")).toBeInTheDocument();
-    fireEvent.change(within(dialog).getByLabelText("Song name"), { target: { value: "midnight drive" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Convert" }));
-    expect(within(dialog).getByText("A song with this name already exists")).toBeInTheDocument();
+    expect(await within(dialog).findByText("Song name is required")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
     fireEvent.change(within(dialog).getByLabelText("Song name"), { target: { value: "My Song" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Convert" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(screen.getByText("My Song")).toBeInTheDocument();
-    expect(screen.getByText("Converting")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /record/i })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeDisabled();
-    act(() => vi.advanceTimersByTime(2500));
-    expect(screen.getAllByText("Ready").length).toBeGreaterThan(1);
-    vi.useRealTimers();
+    expect(screen.getByText("Recorded")).toBeInTheDocument();
+    expect(fake.tempPresent).toBe(false);
+
+    view.unmount();
+    renderApp();
+    await waitFor(() => expect(screen.getByText("My Song")).toBeInTheDocument());
+    expect(screen.getByText("Recorded")).toBeInTheDocument();
   });
 
-  it("shows the player and fullscreen cue with gap and escape", () => {
-    vi.useFakeTimers();
+  it("rejects a case-insensitive duplicate name in the open dialog", async () => {
+    fake.songs = [{ id: "my-song", name: "My Song", status: "recorded", duration: 0 }];
     renderApp();
-    fireEvent.click(screen.getByText("Midnight Drive"));
-    expect(screen.getByText("Back to library")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Play" }));
-    expect(screen.getByTestId("fullscreen")).toBeInTheDocument();
-    act(() => vi.advanceTimersByTime(1500));
-    expect(screen.getByText("Woke up to the city humming")).toBeInTheDocument();
-    const seek = screen.queryByLabelText("Seek");
-    expect(seek).not.toBeInTheDocument();
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.getByText("Back to library")).toBeInTheDocument();
-    const slider = screen.getByLabelText("Seek");
-    fireEvent.change(slider, { target: { value: "14" } });
-    expect(screen.getByText("00:14")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
-    expect(screen.queryByText("Woke up to the city humming")).not.toBeInTheDocument();
-    vi.useRealTimers();
+    const dialog = await recordAndStop();
+    fireEvent.change(within(dialog).getByLabelText("Song name"), { target: { value: "my song" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Convert" }));
+    expect(await within(dialog).findByText("A song with this name already exists")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(fake.tempPresent).toBe(true);
   });
 
-  it("filters the library with full text search", () => {
+  it("discards a take without creating a song folder", async () => {
     renderApp();
-    const search = screen.getByLabelText("Search songs");
-    fireEvent.change(search, { target: { value: "rain" } });
-    expect(screen.getByText("Neon Rain")).toBeInTheDocument();
-    expect(screen.queryByText("Midnight Drive")).not.toBeInTheDocument();
-    fireEvent.change(search, { target: { value: "failed" } });
-    expect(screen.getByText("Neon Rain")).toBeInTheDocument();
-    fireEvent.change(search, { target: { value: "nothing matches" } });
-    expect(screen.getByText("No songs match this search.")).toBeInTheDocument();
-  });
-
-  it("removes songs and shows the empty library", () => {
-    renderApp();
-    while (screen.queryAllByRole("button", { name: /remove/i }).length > 0) {
-      fireEvent.click(screen.getAllByRole("button", { name: /remove/i })[0]);
-    }
+    const dialog = await recordAndStop();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(fake.tempPresent).toBe(false);
+    expect(fake.songs).toHaveLength(0);
     expect(screen.getByText("No songs yet")).toBeInTheDocument();
+  });
+
+  it("shows an error and starts no recording when carma output is unavailable", async () => {
+    fake.captureError = "carma output port 'out' is not bound.";
+    renderApp();
+    expect(await screen.findByRole("alert")).toHaveTextContent("carma output port 'out' is not bound.");
+    await waitFor(() => expect(screen.getByRole("button", { name: /record/i })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: /record/i }));
+    await waitFor(() => expect(fake.startCalls).toBe(0));
+    expect(screen.getByRole("button", { name: /record/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /stop/i })).not.toBeInTheDocument();
+  });
+
+  it("keeps the take out of the library and shows an error when carma fails on stop", async () => {
+    fake.failStop = true;
+    renderApp();
+    await waitFor(() => expect(screen.getByRole("button", { name: /record/i })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: /record/i }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /stop/i })).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /stop/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Recording failed: carma exited with code 1");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });

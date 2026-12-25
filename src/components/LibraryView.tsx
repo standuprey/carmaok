@@ -11,11 +11,10 @@ interface LibraryViewProps {
   converting: boolean;
   recording: boolean;
   elapsed: number;
+  error: string | null;
   onStartRecording: () => void;
   onStopRecording: () => void;
   onOpen: (song: Song) => void;
-  onRetry: (id: string) => void;
-  onRemove: (id: string) => void;
 }
 
 export default function LibraryView({
@@ -23,11 +22,10 @@ export default function LibraryView({
   converting,
   recording,
   elapsed,
+  error,
   onStartRecording,
   onStopRecording,
   onOpen,
-  onRetry,
-  onRemove,
 }: LibraryViewProps) {
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
@@ -50,10 +48,18 @@ export default function LibraryView({
             recording={recording}
             elapsed={elapsed}
             disabled={converting}
-            onStart={onStartRecording}
-            onStop={onStopRecording}
+            onStart={() => void onStartRecording()}
+            onStop={() => void onStopRecording()}
           />
         </div>
+        {error ? (
+          <div
+            role="alert"
+            className="mb-4 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+          >
+            {error}
+          </div>
+        ) : null}
         {converting ? (
           <p className="mb-4 text-xs text-muted-foreground">Recording and retries are disabled while a song converts.</p>
         ) : null}
@@ -81,14 +87,7 @@ export default function LibraryView({
         ) : (
           <div className="flex flex-col gap-2">
             {visibleSongs.map((song) => (
-              <SongRow
-                key={song.id}
-                song={song}
-                retryDisabled={converting}
-                onOpen={onOpen}
-                onRetry={onRetry}
-                onRemove={onRemove}
-              />
+              <SongRow key={song.id} song={song} onOpen={onOpen} />
             ))}
           </div>
         )}

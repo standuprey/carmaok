@@ -1,21 +1,50 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { initialSongs, MOCK_DURATION } from "@/data/mock";
+import {
+  checkCapture,
+  convertRecording,
+  discardRecording,
+  initApp,
+  startRecording as startRecordingBackend,
+  stopRecording as stopRecordingBackend,
+} from "@/lib/backend";
 import type { Song, View } from "@/lib/types";
 
-export function useMockLibrary() {
-  const [songs, setSongs] = useState<Song[]>(initialSongs);
+function message(error: unknown): string {
+  return typeof error === "string" ? error : error instanceof Error ? error.message : "Something went wrong";
+}
+
+export function useLibrary() {
+  const [songs, setSongs] = useState<Song[]>([]);
   const [recording, setRecording] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<View>("library");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [position, setPosition] = useState(0);
-  const timers = useRef<Map<string, number>>(new Map());
+  const mounted = useRef(true);
 
   const converting = useMemo(() => songs.some((song) => song.status === "converting"), [songs]);
   const selectedSong = songs.find((song) => song.id === selectedId) ?? null;
+
+  useEffect(() => {
+    mounted.current = true;
+    initApp()
+      .then((loaded) => {
+        if (mounted.current) setSongs(loaded);
+      })
+      .catch((err) => {
+        if (mounted.current) setError(message(err));
+      });
+    checkCapture().catch((err) => {
+      if (mounted.current) setError(message(err));
+    });
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!recording) return;
@@ -38,75 +67,52 @@ export function useMockLibrary() {
     return () => window.clearInterval(timer);
   }, [playing, selectedSong]);
 
-  useEffect(() => {
-    const pending = timers.current;
-    return () => {
-      pending.forEach((timer) => window.clearTimeout(timer));
-      pending.clear();
-    };
-  }, []);
-
-  const startConversion = useCallback((id: string) => {
-    setSongs((current) =>
-      current.map((song) =>
-        song.id === id ? { ...song, status: "converting", error: undefined } : song,
-      ),
-    );
-    const timer = window.setTimeout(() => {
-      timers.current.delete(id);
-      setSongs((current) =>
-        current.map((song) =>
-          song.id === id ? { ...song, status: "ready", duration: MOCK_DURATION } : song,
-        ),
-      );
-    }, 2500);
-    timers.current.set(id, timer);
-  }, []);
-
-  const stopRecording = () => {
-    setRecording(false);
-    setDialogOpen(true);
-  };
-
-  const startRecording = () => {
+  const startRecording = useCallback(async () => {
     if (converting) return;
-    setElapsed(0);
-    setRecording(true);
-  };
-
-  const convert = (name: string): string | null => {
-    const trimmed = name.trim();
-    if (!trimmed) return "Song name is required";
-    if (songs.some((song) => song.name.toLowerCase() === trimmed.toLowerCase())) {
-      return "A song with this name already exists";
+    setError(null);
+    try {
+      await checkCapture();
+      await startRecordingBackend();
+      setElapsed(0);
+      setRecording(true);
+    } catch (err) {
+      setError(message(err));
     }
-    const slug = trimmed.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-    const id = slug || `song-${Date.now()}`;
-    setSongs((current) => [
-      { id, name: trimmed, status: "converting", duration: 0 },
-      ...current,
-    ]);
-    setDialogOpen(false);
-    startConversion(id);
-    return null;
-  };
+  }, [converting]);
 
-  const discard = () => {
+  const stopRecording = useCallback(async () => {
+    try {
+      await stopRecordingBackend();
+      setRecording(false);
+      setDialogOpen(true);
+    } catch (err) {
+      setRecording(false);
+      setError(message(err));
+    }
+  }, []);
+
+  const convert = useCallback(async (name: string): Promise<string | null> => {
+    try {
+      const updated = await convertRecording(name);
+      setSongs(updated);
+      setDialogOpen(false);
+      setElapsed(0);
+      setError(null);
+      return null;
+    } catch (err) {
+      return message(err);
+    }
+  }, []);
+
+  const discard = useCallback(async () => {
+    try {
+      await discardRecording();
+    } catch (err) {
+      setError(message(err));
+    }
     setDialogOpen(false);
     setElapsed(0);
-  };
-
-  const retry = (id: string) => {
-    if (converting) return;
-    startConversion(id);
-  };
-
-  const remove = (id: string) => {
-    const timer = timers.current.get(id);
-    if (timer) window.clearTimeout(timer);
-    timers.current.delete(id);
-    setSongs((current) => current.filter((song) => song.id !== id));
-  };
+  }, []);
 
   const openPlayer = (song: Song) => {
     if (song.status !== "ready") return;
@@ -139,6 +145,7 @@ export function useMockLibrary() {
     recording,
     elapsed,
     dialogOpen,
+    error,
     view,
     selectedSong,
     fullscreen,
@@ -148,8 +155,6 @@ export function useMockLibrary() {
     stopRecording,
     convert,
     discard,
-    retry,
-    remove,
     openPlayer,
     backToLibrary,
     togglePlay,
