@@ -2,6 +2,7 @@ mod capture;
 mod convert;
 mod library;
 mod store;
+mod transcribe;
 
 use capture::AppState;
 use convert::ConversionState;
