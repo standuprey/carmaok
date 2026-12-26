@@ -1,4 +1,6 @@
 use std::io::{BufRead, BufReader, ErrorKind, Read};
+
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -48,6 +50,30 @@ impl ConversionRunner {
 #[derive(Clone, Default)]
 pub struct ConversionState {
     running: Arc<Mutex<bool>>,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+pub struct RetryProgress {
+    pub active: bool,
+    pub total: usize,
+    pub completed: usize,
+    pub current: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct RetryState {
+    status: Arc<Mutex<RetryProgress>>,
+}
+
+pub fn retry_progress(state: &RetryState) -> RetryProgress {
+    state.status.lock().map(|guard| guard.clone()).unwrap_or_default()
+}
+
+fn update_retry_status(state: &RetryState, update: impl FnOnce(&mut RetryProgress)) {
+    if let Ok(mut guard) = state.status.lock() {
+        update(&mut guard);
+    }
 }
 
 pub fn is_busy(state: &ConversionState) -> bool {
@@ -123,7 +149,10 @@ fn spawn_conversion(base: &Path, slug: &str, state: &ConversionState, runner: Co
         .spawn(move || {
             let result = run_conversion(&runner, &base_buf, &slug_buf);
             let update = match result {
-                Ok(()) => store::set_status(&base_buf, &slug_buf, "ready", None),
+                Ok(None) => store::set_status(&base_buf, &slug_buf, "ready", None),
+                Ok(Some(detail)) => {
+                    store::set_status(&base_buf, &slug_buf, "bad_transcription", Some(&detail))
+                }
                 Err(detail) => store::set_status(&base_buf, &slug_buf, "failed", Some(&detail)),
             };
             let _ = update;
@@ -144,7 +173,11 @@ fn spawn_conversion(base: &Path, slug: &str, state: &ConversionState, runner: Co
     }
 }
 
-fn run_conversion(runner: &ConversionRunner, base: &Path, slug: &str) -> Result<(), String> {
+fn run_conversion(
+    runner: &ConversionRunner,
+    base: &Path,
+    slug: &str,
+) -> Result<Option<String>, String> {
     let song_dir = store::song_dir(base, slug)?;
     let stems_exist =
         song_dir.join("vocals.wav").exists() && song_dir.join("instrumental.wav").exists();
@@ -160,13 +193,13 @@ fn run_conversion(runner: &ConversionRunner, base: &Path, slug: &str) -> Result<
         }
     }
     store::set_status(base, slug, "converting", None)?;
-    transcribe::transcribe_song(&runner.transcription, base, slug)?;
+    let bad = transcribe::transcribe_song(&runner.transcription, base, slug)?;
     for name in ["vocals.wav", "instrumental.wav", "subtitles.srt"] {
         if !song_dir.join(name).exists() {
             return Err(format!("Conversion failed: missing {name} after conversion"));
         }
     }
-    Ok(())
+    Ok(bad)
 }
 
 pub fn install_separation(runner: &SeparationRunner) -> Result<(), String> {
@@ -311,7 +344,7 @@ pub fn retry_conversion_with(
         .into_iter()
         .find(|song| song.id == slug)
         .ok_or_else(|| "Song not found".to_string())?;
-    if song.status != "failed" {
+    if song.status != "failed" && song.status != "recorded" && song.status != "bad_transcription" {
         return Err("Only failed songs can be retried".to_string());
     }
     if !store::original_path(base, slug)?.exists() {
@@ -321,6 +354,90 @@ pub fn retry_conversion_with(
     *guard = true;
     drop(guard);
     spawn_conversion(base, slug, state, runner.clone());
+    library::scan_songs(base)
+}
+
+pub fn retry_all_failed(
+    base: &Path,
+    state: &ConversionState,
+    retry_state: &RetryState,
+) -> Result<Vec<Song>, String> {
+    let mut guard = lock_idle(state)?;
+    let songs = library::scan_songs(base)?;
+    let entries: Vec<(String, String)> = songs
+        .iter()
+        .filter(|song| {
+            song.status == "failed"
+                || song.status == "recorded"
+                || song.status == "bad_transcription"
+        })
+        .map(|song| (song.id.clone(), song.name.clone()))
+        .collect();
+    if entries.is_empty() {
+        return Ok(songs);
+    }
+    let first_slug = entries[0].0.clone();
+    store::set_status(base, &first_slug, "converting", None)?;
+    *guard = true;
+    drop(guard);
+    update_retry_status(retry_state, |status| {
+        *status = RetryProgress {
+            active: true,
+            total: entries.len(),
+            completed: 0,
+            current: Some(entries[0].1.clone()),
+            error: None,
+        };
+    });
+    let worker_state = state.clone();
+    let retry_worker = retry_state.clone();
+    let base_buf = base.to_path_buf();
+    let worker_entries = entries.clone();
+    let spawned = std::thread::Builder::new()
+        .name("retry-failed".to_string())
+        .spawn(move || {
+            let runner = ConversionRunner::from_env();
+            for (index, (slug, name)) in worker_entries.iter().enumerate() {
+                update_retry_status(&retry_worker, |status| {
+                    status.current = Some(name.clone());
+                    status.completed = index;
+                });
+                if index > 0 {
+                    if store::set_status(&base_buf, slug, "converting", None).is_err() {
+                        continue;
+                    }
+                    if let Ok(mut running) = worker_state.running.lock() {
+                        *running = true;
+                    }
+                }
+                spawn_conversion(&base_buf, slug, &worker_state, runner.clone());
+                wait_until_idle(&worker_state);
+                update_retry_status(&retry_worker, |status| {
+                    status.completed = index + 1;
+                });
+            }
+            update_retry_status(&retry_worker, |status| {
+                status.active = false;
+                status.current = None;
+            });
+        });
+    if let Err(err) = spawned {
+        if let Ok(mut running) = state.running.lock() {
+            *running = false;
+        }
+        let _ = store::set_status(
+            base,
+            &first_slug,
+            "failed",
+            Some(&format!("Retry failed to start: {err}")),
+        );
+        update_retry_status(retry_state, |status| {
+            status.active = false;
+            status.current = None;
+            status.error = Some(format!("Could not start retrying failed songs: {err}"));
+        });
+        return Err(format!("Could not start retrying failed songs: {err}"));
+    }
     library::scan_songs(base)
 }
 
@@ -497,7 +614,13 @@ exit 0
     struct FakeStt(SttControl);
 
     impl SpeechToText for FakeStt {
-        fn transcribe(&self, _audio: &Path, _model: &str, _api_key: &str) -> Result<Value, String> {
+        fn transcribe(
+            &self,
+            _audio: &Path,
+            _model: &str,
+            _api_key: &str,
+            _prompt: Option<&str>,
+        ) -> Result<Value, String> {
             *self.0.calls.lock().unwrap() += 1;
             self.0.response.lock().unwrap().clone()
         }
@@ -846,4 +969,7 @@ exit 0
         wait_for_status(&base, "my-song", "ready");
         let _ = fs::remove_dir_all(&dir);
     }
+
+
+
 }

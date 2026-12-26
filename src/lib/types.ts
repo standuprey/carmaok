@@ -1,4 +1,4 @@
-export type SongStatus = "ready" | "converting" | "failed" | "recorded";
+export type SongStatus = "ready" | "converting" | "failed" | "recorded" | "bad_transcription";
 
 export interface Song {
   id: string;
@@ -34,4 +34,12 @@ export interface WordTiming {
   word: string;
   start: number;
   end: number;
+}
+
+export interface RetryProgress {
+  active: boolean;
+  total: number;
+  completed: number;
+  current?: string | null;
+  error?: string | null;
 }

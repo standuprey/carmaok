@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { karaokeState } from "@/lib/karaoke";
-import { activeCue } from "@/lib/srt";
+import { activeCue, upcomingCue } from "@/lib/srt";
 import type { Cue, WordTiming } from "@/lib/types";
 import { youtubeBridgePort } from "@/lib/backend";
 import { formatTime } from "@/lib/utils";
@@ -29,7 +29,7 @@ export default function FullscreenView({
   onTogglePlay,
   onExit,
 }: FullscreenViewProps) {
-  const cue = activeCue(cues, position);
+  const cue = activeCue(cues, position) ?? upcomingCue(cues, position);
   const videoId = youtubeVideoId(youtubeUrl);
   const [bridgePort, setBridgePort] = useState<number | null>(null);
   useEffect(() => {
@@ -87,6 +87,14 @@ export default function FullscreenView({
     sendToBridge(playing ? "play" : "pause");
   }, [playing, embedUrl, sendToBridge]);
 
+  useEffect(() => {
+    if (!embedUrl || !playing) return;
+    const timer = window.setInterval(() => {
+      sendToBridge("sync", { time: positionRef.current });
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [embedUrl, playing, sendToBridge]);
+
   const handleSeek = useCallback(
     (value: number) => {
       onSeek(value);
@@ -107,11 +115,18 @@ export default function FullscreenView({
       } else if (event.key === " ") {
         event.preventDefault();
         onTogglePlay();
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        const max = duration > 0 ? duration : Number.MAX_SAFE_INTEGER;
+        handleSeek(Math.min(max, positionRef.current + 10));
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        handleSeek(Math.max(0, positionRef.current - 10));
       }
     };
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, [onTogglePlay, onExit]);
+  }, [onTogglePlay, onExit, handleSeek, duration]);
 
   const lyricGroups: { wordIndex: number; gap: string; syllables: { index: number; text: string }[] }[] = [];
   let trailing = "";
@@ -161,9 +176,9 @@ export default function FullscreenView({
           <div className="relative max-w-full">
             <p
               data-testid="lyric-text"
-              className={`max-h-[calc(100vh-180px)] max-w-[min(90vw,72rem)] overflow-hidden whitespace-pre-line break-words rounded-2xl bg-[rgba(0,0,0,0.7)] px-5 py-3 text-center font-medium leading-snug tracking-tight text-white md:px-8 md:py-4 ${cueSize}`}
+              className={`max-h-[calc(100vh-180px)] max-w-[min(90vw,72rem)] overflow-hidden whitespace-pre-line break-words rounded-2xl bg-[rgba(0,0,0,0.7)] px-5 py-3 text-center font-medium uppercase leading-snug tracking-tight text-white md:px-8 md:py-4 ${cueSize}`}
             >
-              {karaoke && karaoke.syllables.length
+              {words && words.length > 0 && karaoke && karaoke.timed && karaoke.syllables.length
                 ? (
                     <>
                       {lyricGroups.map((group) => (

@@ -1,22 +1,27 @@
 import { useState } from "react";
-import { MicVocal, Search } from "lucide-react";
+import { MicVocal, RotateCw, Search } from "lucide-react";
 import AddYoutubeDialog from "@/components/AddYoutubeDialog";
 import Header from "@/components/Header";
 import SongEditDialog from "@/components/SongEditDialog";
 import SongRow from "@/components/SongRow";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { ImportProgress, Song } from "@/lib/types";
+import type { ImportProgress, RetryProgress, Song } from "@/lib/types";
 
 interface LibraryViewProps {
   songs: Song[];
   converting: boolean;
   importing: boolean;
   importProgress: ImportProgress | null;
+  retrying: boolean;
+  retryProgress: RetryProgress | null;
   error: string | null;
+  recordingSlug: string | null;
   onAddYoutube: (url: string) => Promise<string | null>;
+  onToggleRecording: (song: Song) => void;
   onOpenSettings: () => void;
   onRetry: (song: Song) => void;
+  onRetryAllFailed: () => void;
   onEditSong: (slug: string, name: string, youtubeUrl: string) => Promise<string | null>;
   onDeleteSong: (slug: string) => Promise<string | null>;
   onRemove: (song: Song) => void;
@@ -28,10 +33,15 @@ export default function LibraryView({
   converting,
   importing,
   importProgress,
+  retrying,
+  retryProgress,
   error,
+  recordingSlug,
   onAddYoutube,
+  onToggleRecording,
   onOpenSettings,
   onRetry,
+  onRetryAllFailed,
   onEditSong,
   onDeleteSong,
   onRemove,
@@ -40,6 +50,12 @@ export default function LibraryView({
   const [query, setQuery] = useState("");
   const [editingSong, setEditingSong] = useState<Song | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  const failedCount = songs.filter(
+    (song) =>
+      song.status === "failed" ||
+      song.status === "recorded" ||
+      song.status === "bad_transcription",
+  ).length;
   const needle = query.trim().toLowerCase();
   const visibleSongs = needle
     ? songs.filter((song) =>
@@ -52,6 +68,16 @@ export default function LibraryView({
       <Header onOpenSettings={onOpenSettings} />
       <main className="mx-auto w-full max-w-3xl px-6 py-8">
         <div className="mb-6 flex flex-wrap items-center justify-end gap-4">
+          {failedCount > 0 ? (
+            <Button
+              variant="secondary"
+              size="lg"
+              disabled={converting || importing || retrying}
+              onClick={onRetryAllFailed}
+            >
+              <RotateCw /> Retry all failed
+            </Button>
+          ) : null}
           <Button
             variant="destructive"
             size="lg"
@@ -67,6 +93,21 @@ export default function LibraryView({
             className="mb-4 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
           >
             {error}
+          </div>
+        ) : null}
+        {retryProgress && (retryProgress.active || retryProgress.error) ? (
+          <div
+            role="status"
+            data-testid="retry-progress"
+            className="mb-4 rounded-lg border border-border bg-card px-4 py-3 text-sm"
+          >
+            {retryProgress.active ? (
+              <p>
+                {Math.min(retryProgress.completed + 1, retryProgress.total)}/{retryProgress.total} -{" "}
+                {retryProgress.current ?? ""}...
+              </p>
+            ) : null}
+            {retryProgress.error ? <p className="mt-1 text-xs text-destructive">{retryProgress.error}</p> : null}
           </div>
         ) : null}
         {importProgress && (importProgress.active || importProgress.error) ? (
@@ -116,7 +157,9 @@ export default function LibraryView({
                 key={song.id}
                 song={song}
                 converting={converting}
+                recordingSlug={recordingSlug}
                 onRetry={onRetry}
+                onToggleRecording={onToggleRecording}
                 onEdit={setEditingSong}
                 onRemove={onRemove}
                 onOpen={onOpen}

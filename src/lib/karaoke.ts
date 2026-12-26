@@ -17,6 +17,7 @@ export interface KaraokeState {
   charProgress: number;
   started: boolean;
   holding: boolean;
+  timed: boolean;
 }
 
 export function estimateSyllables(word: string): number {
@@ -146,7 +147,7 @@ export function karaokeState(
   }
   const totalChars = Math.max(1, text.length);
   const count = rawSyllables.length;
-  const clamped = Math.min(end, Math.max(start, position));
+  const clamped = Math.min(end, position);
   if (count === 0) {
     return {
       syllables: [],
@@ -156,6 +157,7 @@ export function karaokeState(
       charProgress: 0,
       started: false,
       holding: false,
+      timed: false,
     };
   }
 
@@ -178,6 +180,7 @@ export function karaokeState(
           (syllable.charStart + withinSyllable * (syllable.charEnd - syllable.charStart)) / totalChars,
         started: true,
         holding: false,
+        timed: true,
       };
     }
     if (clamped < syllables[0].start) {
@@ -189,6 +192,7 @@ export function karaokeState(
         charProgress: syllables[0].charStart / totalChars,
         started: false,
         holding: false,
+        timed: true,
       };
     }
     let previous = 0;
@@ -204,6 +208,7 @@ export function karaokeState(
       charProgress: (syllable.charStart + syllable.charEnd) / 2 / totalChars,
       started: true,
       holding: true,
+      timed: true,
     };
   }
 
@@ -231,5 +236,6 @@ export function karaokeState(
     charProgress,
     started: clamped >= start,
     holding: false,
+    timed: false,
   };
 }

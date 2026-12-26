@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AppSettings, ImportProgress, Song } from "@/lib/types";
+import type { AppSettings, ImportProgress, RetryProgress, Song } from "@/lib/types";
 
 export function initApp(): Promise<Song[]> {
   return invoke<Song[]>("init_app");
@@ -7,6 +7,14 @@ export function initApp(): Promise<Song[]> {
 
 export function scanLibrary(): Promise<Song[]> {
   return invoke<Song[]>("scan_library");
+}
+
+export function retryAllFailed(): Promise<Song[]> {
+  return invoke<Song[]>("retry_all_failed");
+}
+
+export function retryStatus(): Promise<RetryProgress> {
+  return invoke<RetryProgress>("retry_status");
 }
 
 export function retryConversion(slug: string): Promise<Song[]> {
@@ -23,6 +31,18 @@ export function saveSettings(openrouterApiKey: string, ytdlpCookiesBrowser: stri
 
 export function addYoutube(url: string): Promise<ImportProgress> {
   return invoke<ImportProgress>("add_youtube", { url });
+}
+
+export function startSongRecording(slug: string): Promise<void> {
+  return invoke<void>("start_song_recording", { slug });
+}
+
+export function stopSongRecording(): Promise<Song[]> {
+  return invoke<Song[]>("stop_song_recording");
+}
+
+export function recordingSlug(): Promise<string | null> {
+  return invoke<string | null>("recording_slug");
 }
 
 export function youtubeBridgePort(): Promise<number> {

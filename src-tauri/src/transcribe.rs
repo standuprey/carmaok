@@ -14,7 +14,13 @@ pub const OPENROUTER_TRANSCRIPTIONS_URL: &str = "https://openrouter.ai/api/v1/au
 pub const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
 
 pub trait SpeechToText: Send + Sync {
-    fn transcribe(&self, audio: &Path, model: &str, api_key: &str) -> Result<Value, String>;
+    fn transcribe(
+        &self,
+        audio: &Path,
+        model: &str,
+        api_key: &str,
+        prompt: Option<&str>,
+    ) -> Result<Value, String>;
 }
 
 pub struct CurlSpeechToText {
@@ -54,8 +60,15 @@ fn provider_error_detail(stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 impl SpeechToText for CurlSpeechToText {
-    fn transcribe(&self, audio: &Path, model: &str, api_key: &str) -> Result<Value, String> {
-        let output = Command::new("curl")
+    fn transcribe(
+        &self,
+        audio: &Path,
+        model: &str,
+        api_key: &str,
+        prompt: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut command = Command::new("curl");
+        command
             .arg("--silent")
             .arg("--show-error")
             .arg("--fail-with-body")
@@ -68,7 +81,11 @@ impl SpeechToText for CurlSpeechToText {
             .arg("--form-string")
             .arg("timestamp_granularities[]=segment")
             .arg("--form-string")
-            .arg("timestamp_granularities[]=word")
+            .arg("timestamp_granularities[]=word");
+        if let Some(prompt) = prompt.map(str::trim).filter(|value| !value.is_empty()) {
+            command.arg("--form-string").arg(format!("prompt={prompt}"));
+        }
+        let output = command
             .arg("-F")
             .arg(format!("file=@{}", audio.display()))
             .arg(&self.endpoint)
@@ -243,6 +260,27 @@ pub struct WordTiming {
     pub end: f64,
 }
 
+pub fn sanitize_word_timings(words: Vec<WordTiming>) -> Vec<WordTiming> {
+    let mut clean: Vec<WordTiming> = Vec::with_capacity(words.len());
+    for word in words {
+        if word.end <= word.start + 0.001 {
+            continue;
+        }
+        if let Some(previous) = clean.last() {
+            if word.start < previous.start - 0.05 {
+                continue;
+            }
+            if (word.start - previous.start).abs() < 0.002
+                && (word.end - previous.end).abs() < 0.002
+            {
+                continue;
+            }
+        }
+        clean.push(word);
+    }
+    clean
+}
+
 pub fn extract_word_timings(response: &Value, offset: f64) -> Vec<WordTiming> {
     let Some(entries) = response.get("words").and_then(|value| value.as_array()) else {
         return Vec::new();
@@ -273,7 +311,7 @@ pub fn extract_word_timings(response: &Value, offset: f64) -> Vec<WordTiming> {
             end: end + offset,
         });
     }
-    words
+    sanitize_word_timings(words)
 }
 
 #[cfg(test)]
@@ -373,6 +411,7 @@ pub fn build_srt_with_words(
             .filter(|(key, _)| !key.is_empty())
             .collect();
         let mut cursor = 0usize;
+        let mut last_start = 0.0;
         for entry in &mut entries {
             let keys: Vec<String> = entry
                 .2
@@ -397,10 +436,7 @@ pub fn build_srt_with_words(
                     }
                 }
                 match found {
-                    Some(timing) => {
-                        matched.push(timing);
-                        cursor = probe;
-                    }
+                    Some(timing) => matched.push(timing),
                     None => {
                         ok = false;
                         break;
@@ -410,9 +446,11 @@ pub fn build_srt_with_words(
             if ok && !matched.is_empty() {
                 let first_start = matched.first().unwrap().start;
                 let last_end = matched.last().unwrap().end;
-                if first_start >= 0.0 && last_end >= first_start {
+                if first_start >= 0.0 && last_end >= first_start && first_start + 0.001 >= last_start {
                     entry.0 = first_start;
                     entry.1 = last_end;
+                    cursor = probe;
+                    last_start = first_start;
                 }
             }
         }
@@ -511,6 +549,257 @@ pub fn repair_subtitle_start(srt: &str, ffmpeg: &Path, vocals: &Path) -> Option<
     Some(srt.replacen(timing_line, &replacement, 1))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptionCue {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+fn parse_vtt_time(value: &str) -> Option<f64> {
+    let parts: Vec<&str> = value.trim().split(':').collect();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [h, m, s] => (h.parse::<f64>().ok()?, m.parse::<f64>().ok()?, *s),
+        [m, s] => (0.0, m.parse::<f64>().ok()?, *s),
+        _ => return None,
+    };
+    let (secs, millis) = seconds.split_once('.').or_else(|| seconds.split_once(','))?;
+    let secs = secs.parse::<f64>().ok()?;
+    let millis = millis.chars().take(3).collect::<String>();
+    let millis = millis.parse::<f64>().ok()? / 10f64.powi(millis.len() as i32);
+    Some(hours * 3600.0 + minutes * 60.0 + secs + millis)
+}
+
+fn clean_caption_text(raw: &str) -> String {
+    let mut text = String::new();
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        if ch == '<' {
+            in_tag = true;
+        } else if ch == '>' {
+            in_tag = false;
+        } else if !in_tag {
+            text.push(ch);
+        }
+    }
+    let cleaned = text.replace('♪', " ");
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn parse_vtt_captions(body: &str) -> Vec<CaptionCue> {
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut cues = Vec::new();
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        let Some(timing_index) = lines.iter().position(|line| line.contains("-->")) else {
+            continue;
+        };
+        let timing = lines[timing_index];
+        let Some((start_raw, rest)) = timing.split_once("-->") else {
+            continue;
+        };
+        let end_raw = rest.split_whitespace().next().unwrap_or("");
+        let (Some(start), Some(end)) = (parse_vtt_time(start_raw), parse_vtt_time(end_raw)) else {
+            continue;
+        };
+        if end <= start {
+            continue;
+        }
+        let text = clean_caption_text(&lines[timing_index + 1..].join(" "));
+        if text.is_empty() || !text.chars().any(|ch| ch.is_alphanumeric()) {
+            continue;
+        }
+        if (text.starts_with('(') && text.ends_with(')'))
+            || (text.starts_with('[') && text.ends_with(']'))
+        {
+            continue;
+        }
+        cues.push(CaptionCue { start, end, text });
+    }
+    cues.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+    cues
+}
+
+#[cfg(test)]
+fn caption_word_timings(cues: &[CaptionCue]) -> Vec<WordTiming> {
+    let mut words = Vec::new();
+    for cue in cues {
+        let tokens: Vec<&str> = cue
+            .text
+            .split_whitespace()
+            .filter(|token| token.chars().any(|ch| ch.is_alphanumeric()))
+            .collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let weights: Vec<usize> = tokens
+            .iter()
+            .map(|token| {
+                token
+                    .chars()
+                    .filter(|ch| ch.is_alphanumeric())
+                    .count()
+                    .max(1)
+            })
+            .collect();
+        let total: usize = weights.iter().sum::<usize>().max(1);
+        let span = (cue.end - cue.start).max(0.0);
+        let mut cursor = cue.start;
+        for (token, weight) in tokens.iter().zip(weights.iter()) {
+            let duration = span * *weight as f64 / total as f64;
+            words.push(WordTiming {
+                word: token.to_string(),
+                start: cursor,
+                end: cursor + duration,
+            });
+            cursor += duration;
+        }
+    }
+    sanitize_word_timings(words)
+}
+
+#[cfg(test)]
+fn build_srt_from_captions(cues: &[CaptionCue]) -> String {
+    let blocks: Vec<String> = cues
+        .iter()
+        .enumerate()
+        .map(|(index, cue)| {
+            format!(
+                "{}\n{} --> {}\n{}",
+                index + 1,
+                format_timestamp(cue.start),
+                format_timestamp(cue.end),
+                cue.text
+            )
+        })
+        .collect();
+    format!("{}\n", blocks.join("\n\n"))
+}
+
+fn fetch_youtube_captions(song_dir: &Path) -> Option<Vec<CaptionCue>> {
+    let doc = fs::read_to_string(song_dir.join("song.json")).ok()?;
+    let value: Value = serde_json::from_str(&doc).ok()?;
+    let url = value.get("youtubeUrl").and_then(|value| value.as_str())?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let tmp_dir = song_dir.join("tmp").join("youtube-subs");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).ok()?;
+    let template = tmp_dir.join("captions.%(ext)s");
+    let output = Command::new("yt-dlp")
+        .args([
+            "--skip-download",
+            "--write-subs",
+            "--no-playlist",
+            "--no-warnings",
+            "--sub-format",
+            "vtt",
+            "--sub-langs",
+            "en,en-.*,orig",
+        ])
+        .args(crate::import::ytdlp_auth_args())
+        .arg("-o")
+        .arg(&template)
+        .arg(url)
+        .output();
+    let vtt_text = output.ok().and_then(|_output| {
+        let entries = fs::read_dir(&tmp_dir).ok()?;
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("vtt"))
+            .collect();
+        files.sort();
+        files.first().and_then(|path| fs::read_to_string(path).ok())
+    });
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let body = vtt_text?;
+    let cues = parse_vtt_captions(&body);
+    if cues.is_empty() {
+        None
+    } else {
+        Some(cues)
+    }
+}
+
+fn caption_prompt(cues: &[CaptionCue]) -> String {
+    let mut prompt = String::new();
+    for cue in cues {
+        if !prompt.is_empty() {
+            prompt.push(' ');
+        }
+        prompt.push_str(&cue.text);
+        if prompt.chars().count() > 800 {
+            break;
+        }
+    }
+    prompt.chars().take(800).collect()
+}
+
+fn normalized_tokens(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(normalize_word_key)
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn transcript_text(response: &Value) -> String {
+    if let Some(segments) = response.get("segments").and_then(|value| value.as_array()) {
+        let joined = segments
+            .iter()
+            .filter_map(|segment| segment.get("text").and_then(|value| value.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !joined.trim().is_empty() {
+            return joined;
+        }
+    }
+    response
+        .get("text")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn lcs_len(a: &[String], b: &[String]) -> usize {
+    let mut previous = vec![0usize; b.len() + 1];
+    let mut current = vec![0usize; b.len() + 1];
+    for left in a {
+        for (index, right) in b.iter().enumerate() {
+            current[index + 1] = if left == right {
+                previous[index] + 1
+            } else {
+                previous[index + 1].max(current[index])
+            };
+        }
+        std::mem::swap(&mut previous, &mut current);
+        current.fill(0);
+    }
+    previous[b.len()]
+}
+
+pub fn flag_bad_transcript(response: &Value, captions: &[CaptionCue]) -> Option<String> {
+    let mut caption_words = Vec::new();
+    for cue in captions {
+        caption_words.extend(normalized_tokens(&cue.text));
+    }
+    if caption_words.len() < 4 {
+        return None;
+    }
+    let transcript_words = normalized_tokens(&transcript_text(response));
+    let longest = caption_words.len().max(transcript_words.len()).max(1);
+    let similarity = lcs_len(&caption_words, &transcript_words) as f64 / longest as f64;
+    if similarity < 0.55 {
+        Some(format!(
+            "Bad transcription: only {}% of words match the YouTube captions",
+            (similarity * 100.0).round()
+        ))
+    } else {
+        None
+    }
+}
+
 fn last_line(bytes: &[u8]) -> Option<String> {
     String::from_utf8_lossy(bytes)
         .lines()
@@ -524,12 +813,14 @@ pub fn transcribe_song(
     runner: &TranscribeRunner,
     base: &Path,
     slug: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let song_dir = store::song_dir(base, slug)?;
     let vocals = song_dir.join("vocals.wav");
     if !vocals.exists() {
         return Err("Transcription failed: vocals.wav is missing".to_string());
     }
+    let captions = fetch_youtube_captions(&song_dir);
+    let prompt = captions.as_deref().map(caption_prompt);
     let api_key = runner
         .api_key
         .as_deref()
@@ -542,7 +833,7 @@ pub fn transcribe_song(
     let temp_audio = tmp_dir.join("transcription.mp3");
     let _ = fs::remove_file(&temp_audio);
 
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Result<Option<String>, String> {
         let offset = 0.0;
         let output = Command::new(&runner.ffmpeg)
             .arg("-y")
@@ -585,7 +876,9 @@ pub fn transcribe_song(
                 "Transcription failed: transcoded audio is {size} bytes and exceeds the 25 MB OpenRouter upload limit"
             ));
         }
-        let response = runner.client.transcribe(&temp_audio, &runner.model, api_key)?;
+        let response = runner
+            .client
+            .transcribe(&temp_audio, &runner.model, api_key, prompt.as_deref())?;
         let words = extract_word_timings(&response, offset);
         let srt = build_srt_with_words(&response, &words, offset)?;
         store::write_subtitles(base, slug, &srt)?;
@@ -598,7 +891,10 @@ pub fn transcribe_song(
             fs::write(&words_path, body)
                 .map_err(|err| format!("Transcription failed: could not write word timings: {err}"))?;
         }
-        Ok(())
+        let bad = captions
+            .as_deref()
+            .and_then(|cues| flag_bad_transcript(&response, cues));
+        Ok(bad)
     })();
 
     let _ = fs::remove_file(&temp_audio);
@@ -702,7 +998,13 @@ exit 0
     }
 
     impl SpeechToText for FakeClient {
-        fn transcribe(&self, audio: &Path, model: &str, api_key: &str) -> Result<Value, String> {
+        fn transcribe(
+            &self,
+            audio: &Path,
+            model: &str,
+            api_key: &str,
+            _prompt: Option<&str>,
+        ) -> Result<Value, String> {
             self.calls.lock().unwrap().push((
                 audio.display().to_string(),
                 model.to_string(),
@@ -770,6 +1072,55 @@ exit 0
         );
         assert!(blocks[0].contains("00:00:06,000 -->"));
         assert!(blocks.last().unwrap().contains("--> 00:00:30,000"));
+    }
+
+    #[test]
+    fn parses_vtt_captions_and_builds_caption_cues() {
+        let body = "WEBVTT\n\n00:00:05.000 --> 00:00:08.500\n<v Singer>Hello ♪ world</v>\nsecond line\n\n00:09.000 --> 00:10.000\n(MUSIC)\n\n00:11.000 --> 00:12.000\n\n";
+        let cues = parse_vtt_captions(body);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].start, 5.0);
+        assert_eq!(cues[0].end, 8.5);
+        assert_eq!(cues[0].text, "Hello world second line");
+        let words = caption_word_timings(&cues);
+        assert_eq!(words.len(), 4);
+        assert_eq!(words[0].word, "Hello");
+        assert!(words[0].start == 5.0);
+        assert_eq!(words[3].end, 8.5);
+        assert!(build_srt_from_captions(&cues).contains("1\n00:00:05,000 --> 00:00:08,500\nHello world second line"));
+    }
+
+    #[test]
+    fn flags_dissimilar_transcript_against_captions() {
+        let captions = vec![CaptionCue {
+            start: 1.0,
+            end: 4.0,
+            text: "High time we made a stand and shook up the views of the common man".into(),
+        }];
+        let matching = json!({"segments":[{"start":1.0,"end":4.0,"text":"High time we made a stand and shook up the views of the common man"}]});
+        assert_eq!(flag_bad_transcript(&matching, &captions), None);
+        let wrong = json!({"segments":[{"start":1.0,"end":4.0,"text":"Completely unrelated words about something else entirely"}]});
+        assert!(flag_bad_transcript(&wrong, &captions)
+            .unwrap()
+            .starts_with("Bad transcription"));
+    }
+
+    #[test]
+    fn drops_zero_duration_and_duplicate_word_timings() {
+        let words = vec![
+            WordTiming { word: "One".into(), start: 1.0, end: 1.4 },
+            WordTiming { word: "bad".into(), start: 2.0, end: 2.0 },
+            WordTiming { word: "dup".into(), start: 1.0, end: 1.4 },
+            WordTiming { word: "Two".into(), start: 3.0, end: 3.5 },
+        ];
+        let clean = sanitize_word_timings(words);
+        assert_eq!(
+            clean,
+            vec![
+                WordTiming { word: "One".into(), start: 1.0, end: 1.4 },
+                WordTiming { word: "Two".into(), start: 3.0, end: 3.5 },
+            ]
+        );
     }
 
     #[test]
@@ -1008,7 +1359,7 @@ exit 0
             endpoint: format!("http://{addr}/api/v1/audio/transcriptions"),
         };
         let response = client
-            .transcribe(&audio, "openai/whisper-large-v3", "secret-key")
+            .transcribe(&audio, "openai/whisper-large-v3", "secret-key", None)
             .unwrap();
         assert_eq!(response["segments"][0]["text"], "Hi");
         let request = server.join().unwrap().unwrap_or_default();
@@ -1067,10 +1418,12 @@ exit 0
             endpoint: format!("http://{addr}/api/v1/audio/transcriptions"),
         };
         let err = client
-            .transcribe(&audio, "openai/whisper-large-v3", "bad-key")
+            .transcribe(&audio, "openai/whisper-large-v3", "bad-key", None)
             .unwrap_err();
         assert!(err.contains("Invalid API key"), "{err}");
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
+
+
 }

@@ -7,7 +7,9 @@ import type { Song } from "@/lib/types";
 interface SongRowProps {
   song: Song;
   converting: boolean;
+  recordingSlug: string | null;
   onRetry: (song: Song) => void;
+  onToggleRecording: (song: Song) => void;
   onEdit: (song: Song) => void;
   onRemove: (song: Song) => void;
   onOpen: (song: Song) => void;
@@ -17,11 +19,26 @@ const STATUS_LABELS: Record<Song["status"], string> = {
   ready: "Ready",
   converting: "Converting",
   failed: "Failed",
-  recorded: "Recorded",
+  recorded: "Failed",
+  bad_transcription: "Bad transcription",
 };
 
-export default function SongRow({ song, converting, onRetry, onEdit, onRemove, onOpen }: SongRowProps) {
+export default function SongRow({
+  song,
+  converting,
+  recordingSlug,
+  onRetry,
+  onToggleRecording,
+  onEdit,
+  onRemove,
+  onOpen,
+}: SongRowProps) {
   const ready = song.status === "ready";
+  const badTranscription = song.status === "bad_transcription";
+  const failed =
+    song.status === "failed" || song.status === "recorded" || song.status === "bad_transcription";
+  const recording = recordingSlug === song.id;
+  const anotherRecording = recordingSlug !== null && !recording;
   return (
     <div
       role={ready ? "button" : undefined}
@@ -38,21 +55,45 @@ export default function SongRow({ song, converting, onRetry, onEdit, onRemove, o
       <div className="min-w-0">
         <div className="flex items-center gap-2">
           <span className="truncate font-medium">{song.name}</span>
-          {song.status !== "ready" ? (
-            <span
-              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                song.status === "failed"
-                  ? "bg-destructive/15 text-destructive"
-                  : "bg-secondary text-muted-foreground"
+          {song.status !== "ready" && badTranscription ? (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                onRetry(song);
+              }}
+              disabled={converting}
+              aria-label={`Retry bad transcription ${song.name}`}
+              className="rounded-full bg-destructive/15 px-2 py-0.5 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/25 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Bad transcription
+            </button>
+          ) : song.status !== "ready" && failed ? (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggleRecording(song);
+              }}
+              disabled={anotherRecording}
+              aria-label={recording ? `Stop recording ${song.name}` : `Record ${song.name}`}
+              className={`rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                recording
+                  ? "animate-pulse bg-destructive text-[#121518]"
+                  : "bg-destructive/15 text-destructive hover:bg-destructive/25"
               }`}
             >
+              {recording ? "Recording" : "Failed"}
+            </button>
+          ) : song.status !== "ready" ? (
+            <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
               {song.status === "converting" && song.progress != null
                 ? `Converting ${song.progress}%`
                 : STATUS_LABELS[song.status]}
             </span>
           ) : null}
         </div>
-        {song.status === "failed" && song.error ? (
+        {failed && song.error ? (
           <p className="mt-1 text-xs text-destructive">{song.error}</p>
         ) : null}
         {ready ? <p className="mt-1 text-xs text-muted-foreground">{formatTime(song.duration)}</p> : null}
@@ -88,7 +129,7 @@ export default function SongRow({ song, converting, onRetry, onEdit, onRemove, o
           <Pencil />
         </Button>
       ) : null}
-      {song.status === "failed" ? (
+      {failed ? (
         <SongActions
           song={song}
           converting={converting}

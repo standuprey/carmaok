@@ -145,3 +145,13 @@ export function activeCue(cues: Cue[], position: number): Cue | null {
   }
   return active;
 }
+
+export function upcomingCue(cues: Cue[], position: number, leadSeconds = 0.8): Cue | null {
+  let lastStarted = -1;
+  for (let index = 0; index < cues.length; index += 1) {
+    if (cues[index].start <= position) lastStarted = index;
+  }
+  const next = cues[lastStarted + 1];
+  if (!next || next.start < position) return null;
+  return next.start - position <= leadSeconds + 1e-9 ? next : null;
+}

@@ -23,6 +23,12 @@ var params = new URLSearchParams(location.search);
 var videoId = params.get("video") || "";
 var player = null;
 var wantPlay = true;
+var lastTime = 0;
+function killCaptions() {
+  if (!player) return;
+  try { if (player.unloadModule) player.unloadModule("captions"); } catch (e) {}
+  try { if (player.setOption) player.setOption("captions", "track", {}); } catch (e) {}
+}
 function ready() { return player && typeof player.playVideo === "function"; }
 window.onYouTubeIframeAPIReady = function () {
   player = new YT.Player("player", {
@@ -42,9 +48,17 @@ window.onYouTubeIframeAPIReady = function () {
       onReady: function (event) {
         var target = event.target;
         target.mute();
-        try { if (target.unloadModule) target.unloadModule("captions"); } catch (e) {}
-        try { if (target.setOption) target.setOption("captions", "track", {}); } catch (e) {}
+        killCaptions();
+        setTimeout(killCaptions, 500);
+        setTimeout(killCaptions, 2000);
+        if (lastTime > 0) try { target.seekTo(lastTime, true); } catch (e) {}
         if (wantPlay) target.playVideo();
+      },
+      onStateChange: function (event) {
+        if (event.data === 1) {
+          killCaptions();
+          setTimeout(killCaptions, 500);
+        }
       }
     }
   });
@@ -59,7 +73,16 @@ window.addEventListener("message", function (event) {
     wantPlay = false;
     if (ready()) player.pauseVideo();
   } else if (data.action === "seek") {
-    if (ready()) player.seekTo(Number(data.time) || 0, true);
+    lastTime = Number(data.time) || 0;
+    if (ready()) player.seekTo(lastTime, true);
+  } else if (data.action === "sync") {
+    lastTime = Number(data.time) || 0;
+    if (ready()) {
+      try {
+        var current = player.getCurrentTime();
+        if (Math.abs(current - lastTime) > 0.75) player.seekTo(lastTime, true);
+      } catch (e) {}
+    }
   } else if (data.action === "mute") {
     if (ready()) player.mute();
   }

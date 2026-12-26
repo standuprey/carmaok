@@ -9,27 +9,40 @@ const fake = vi.hoisted(() => ({
   progress: null as number | null,
   importProgress: { active: false, total: 0, completed: 0, current: null as string | null, error: null as string | null },
   settings: { openrouterApiKey: "test-key", ytdlpCookiesBrowser: "firefox" },
+  recordingSlug: null as string | null,
+  retryProgress: { active: false, total: 0, completed: 0, current: null as string | null, error: null as string | null },
   reset() {
     this.songs = [];
     this.finish = null;
     this.progress = null;
     this.importProgress = { active: false, total: 0, completed: 0, current: null, error: null };
     this.settings = { openrouterApiKey: "test-key", ytdlpCookiesBrowser: "firefox" };
+    this.recordingSlug = null;
+    this.retryProgress = { active: false, total: 0, completed: 0, current: null, error: null };
   },
 }));
 
 const fakePlayer = vi.hoisted(() => ({
   subtitles: "",
   audio: new Uint8Array([1, 2, 3, 4]).buffer,
+  loads: [] as string[],
   reset() {
     this.subtitles = "";
     this.audio = new Uint8Array([1, 2, 3, 4]).buffer;
+    this.loads = [];
   },
 }));
 
 vi.mock("@/components/playerBackend", () => ({
   loadSubtitles: vi.fn(async () => fakePlayer.subtitles),
-  loadInstrumental: vi.fn(async () => fakePlayer.audio),
+  loadInstrumental: vi.fn(async () => {
+    fakePlayer.loads.push("instrumental");
+    return fakePlayer.audio;
+  }),
+  loadOriginal: vi.fn(async () => {
+    fakePlayer.loads.push("original");
+    return fakePlayer.audio;
+  }),
   loadWords: vi.fn(async () => null),
 }));
 
@@ -99,10 +112,34 @@ vi.mock("@/lib/backend", () => ({
   }),
   importStatus: vi.fn(async () => ({ ...fake.importProgress })),
   youtubeBridgePort: vi.fn(async () => 45678),
+  recordingSlug: vi.fn(async () => null),
+  startSongRecording: vi.fn(async (slug: string) => {
+    fake.recordingSlug = slug;
+  }),
+  stopSongRecording: vi.fn(async () => {
+    const slug = fake.recordingSlug;
+    fake.recordingSlug = null;
+    fake.songs = fake.songs.map((song) =>
+      song.id === slug ? { ...song, status: "converting", error: undefined } : song,
+    );
+    return [...fake.songs];
+  }),
   getSettings: vi.fn(async () => ({ ...fake.settings })),
   saveSettings: vi.fn(async (openrouterApiKey: string, ytdlpCookiesBrowser: string) => {
     fake.settings = { openrouterApiKey, ytdlpCookiesBrowser };
     return { ...fake.settings };
+  }),
+  retryStatus: vi.fn(async () => ({ ...fake.retryProgress })),
+  retryAllFailed: vi.fn(async () => {
+    fake.retryProgress = { active: true, total: 2, completed: 0, current: "Alpha", error: null };
+    fake.songs = fake.songs.map((song) =>
+      song.status === "failed" ||
+      song.status === "recorded" ||
+      song.status === "bad_transcription"
+        ? { ...song, status: "converting", error: undefined }
+        : song,
+    );
+    return [...fake.songs];
   }),
   retryConversion: vi.fn(async (slug: string) => {
     fake.songs = fake.songs.map((song) =>
@@ -201,6 +238,23 @@ describe("carmaoke library", () => {
     expect(screen.getByRole("dialog")).toBeInTheDocument();
   });
 
+  it("shows recorded songs as Failed, offers edit, and toggles recording from the pill", async () => {
+    fake.songs = [
+      { id: "old-take", name: "Old Take", status: "recorded", duration: 0 },
+      { id: "ready-song", name: "Ready Song", status: "ready", duration: 30 },
+    ];
+    renderApp();
+    await waitFor(() => expect(screen.getByText("Old Take")).toBeInTheDocument());
+    expect(screen.queryByText("Recorded")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit Old Take" })).toBeInTheDocument();
+    const pill = screen.getByRole("button", { name: "Record Old Take" });
+    expect(pill).toHaveTextContent("Failed");
+    fireEvent.click(pill);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stop recording Old Take" })).toHaveTextContent("Recording"));
+    fireEvent.click(screen.getByRole("button", { name: "Stop recording Old Take" }));
+    await waitFor(() => expect(screen.getByText("Converting")).toBeInTheDocument());
+  });
+
   it("shows a failed song with its error and retries it to Ready", async () => {
     fake.songs = [
       {
@@ -213,13 +267,45 @@ describe("carmaoke library", () => {
     ];
     renderApp();
     expect(await screen.findByText("Separation failed: htdemucs_ft model not available")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /retry/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.getByText("Converting")).toBeInTheDocument());
     expect(screen.getByRole("button", { name: /youtube 2 carmaoke/i })).toBeDisabled();
     fake.finish = { status: "ready" };
     expect(await screen.findByRole("button", { name: "Open Neon Rain" })).toBeInTheDocument();
     expect(screen.queryByText("Ready")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /youtube 2 carmaoke/i })).toBeEnabled();
+  });
+
+  it("shows a grey Retry all failed button when failed songs exist", async () => {
+    fake.songs = [
+      { id: "a", name: "Alpha", status: "failed", duration: 0, error: "boom" },
+      { id: "b", name: "Beta", status: "recorded", duration: 0 },
+      { id: "c", name: "Gamma", status: "ready", duration: 30 },
+    ];
+    renderApp();
+    const retryAll = await screen.findByRole("button", { name: /retry all failed/i });
+    expect(retryAll).toBeEnabled();
+    fireEvent.click(retryAll);
+    expect(await screen.findByTestId("retry-progress")).toHaveTextContent("1/2 - Alpha...");
+    await waitFor(() => expect(screen.getAllByText("Converting")).toHaveLength(2));
+    expect(screen.queryByRole("button", { name: /retry all failed/i })).not.toBeInTheDocument();
+  });
+
+  it("shows a Bad transcription pill that retries the song", async () => {
+    fake.songs = [
+      {
+        id: "bad-song",
+        name: "Bad Song",
+        status: "bad_transcription",
+        duration: 30,
+        error: "Bad transcription: only 20% of words match the YouTube captions",
+      },
+    ];
+    renderApp();
+    const pill = await screen.findByRole("button", { name: "Retry bad transcription Bad Song" });
+    expect(pill).toHaveTextContent("Bad transcription");
+    fireEvent.click(pill);
+    await waitFor(() => expect(screen.getByText("Converting")).toBeInTheDocument());
   });
 
   it("removes a failed song from the library", async () => {
@@ -320,9 +406,39 @@ World
     await waitFor(() => expect(audio.paused).toBe(true));
     fireEvent.click(fullscreen);
     await waitFor(() => expect(audio.paused).toBe(false));
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(audio.currentTime).toBeCloseTo(11.5, 5);
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    expect(audio.currentTime).toBeCloseTo(1.5, 5);
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    expect(audio.currentTime).toBe(0);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByTestId("fullscreen")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open Neon Rain" })).toBeInTheDocument();
+  });
+
+  it("shows a With vocals pill on shift and plays the original audio when starting a song", async () => {
+    fakePlayer.subtitles = `1
+00:00:01,000 --> 00:00:03,000
+Hello
+`;
+    fake.songs = [{ id: "neon-rain", name: "Neon Rain", status: "ready", duration: 30 }];
+    renderApp();
+    const row = await screen.findByRole("button", { name: "Open Neon Rain" });
+    expect(screen.queryByTestId("with-vocals-pill")).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Shift" });
+    expect(screen.getByTestId("with-vocals-pill")).toHaveTextContent("With vocals");
+    fireEvent.click(row);
+    await waitFor(() => expect(audios).toHaveLength(1));
+    expect(fakePlayer.loads).toContain("original");
+    expect(fakePlayer.loads).not.toContain("instrumental");
+    fireEvent.keyUp(window, { key: "Shift" });
+    expect(screen.queryByTestId("with-vocals-pill")).not.toBeInTheDocument();
+    act(() => {
+      audios[0].currentTime = 1.5;
+      audios[0].dispatchEvent(new Event("timeupdate"));
+    });
+    expect(within(screen.getByTestId("fullscreen")).getByText("Hello")).toBeInTheDocument();
   });
 
   it("seeks to a new position and shows blank between cues", async () => {
@@ -346,6 +462,8 @@ World
     fireEvent.click(await screen.findByRole("button", { name: "Open Neon Rain" }));
     await waitFor(() => expect(audios).toHaveLength(2));
     fireEvent.change(screen.getByLabelText("Seek"), { target: { value: "3.5" } });
+    expect(within(screen.getByTestId("fullscreen")).getByTestId("lyric-text")).toHaveTextContent("World");
+    fireEvent.change(screen.getByLabelText("Seek"), { target: { value: "7" } });
     expect(within(screen.getByTestId("fullscreen")).queryByTestId("lyric-text")).not.toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.click(await screen.findByRole("button", { name: "Open Neon Rain" }));

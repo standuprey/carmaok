@@ -133,6 +133,48 @@ fn wav_duration(path: &Path) -> Option<f64> {
     }
 }
 
+pub fn ensure_project(base: &Path) -> Result<PathBuf, String> {
+    let dir = base.join("carma");
+    fs::create_dir_all(&dir).map_err(|e| format!("Could not create project folder: {e}"))?;
+    let path = dir.join("project.json");
+    if path.exists() {
+        return Ok(path);
+    }
+    let doc = json!({
+        "format": "carma.project",
+        "version": { "major": 1, "minor": 0 },
+        "sample_rate": 48000,
+        "ticks_per_second": 282_240_000u64,
+        "subdivisions_per_quarter_note": 960,
+        "folder": dir.display().to_string(),
+        "ports": {
+            "inputs": [ { "alias": "in" } ],
+            "outputs": [ { "alias": "out" } ]
+        },
+        "sources": [],
+        "tracks": [],
+        "buses": [{
+            "id": simple_id(),
+            "name": "Master",
+            "channel": { "output": { "port": "out" } }
+        }],
+        "playback": { "start": { "audio": 0 }, "loops": [] },
+        "history": { "limit": 100 },
+        "metronome": {
+            "enabled": false,
+            "count_off_bars": 1,
+            "first_beat": { "frequency_hz": 880, "gain": 0.8 },
+            "other_beats": { "frequency_hz": 440, "gain": 0.6 },
+            "output": { "port": "out" }
+        },
+        "tempo": [ { "at": { "beats": 0 }, "bpm": 120.0 } ],
+        "meter": [ { "at": { "beats": 0 }, "numerator": 4, "denominator": 4 } ]
+    });
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| format!("Could not write project file: {e}"))?;
+    Ok(path)
+}
+
 pub fn init(base: &Path) -> Result<Vec<Song>, String> {
     fs::create_dir_all(base.join("songs")).map_err(|e| format!("Could not create songs folder: {e}"))?;
     fs::create_dir_all(base.join("tmp")).map_err(|e| format!("Could not create temp folder: {e}"))?;
@@ -198,7 +240,14 @@ pub fn scan_songs(base: &Path) -> Result<Vec<Song>, String> {
             youtube_url,
         });
     }
-    songs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    let failed = |status: &str| {
+        status == "failed" || status == "recorded" || status == "bad_transcription"
+    };
+    songs.sort_by(|a, b| {
+        failed(&a.status)
+            .cmp(&failed(&b.status))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     Ok(songs)
 }
 
@@ -452,6 +501,29 @@ mod tests {
             "A song with this name already exists"
         );
         assert!(recording_path(&base).exists());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn sorts_ready_before_failed_and_recorded_songs() {
+        let base = temp_base("sort_failed");
+        init(&base).unwrap();
+        for (dir, name, status) in [
+            ("ready", "Ready", "ready"),
+            ("recorded", "Zeta", "recorded"),
+            ("failed", "Alpha", "failed"),
+        ] {
+            let song_dir = base.join("songs").join(dir);
+            fs::create_dir_all(&song_dir).unwrap();
+            fs::write(
+                song_dir.join("song.json"),
+                format!(r#"{{"name":"{name}","slug":"{dir}","status":"{status}"}}"#),
+            )
+            .unwrap();
+        }
+        let songs = scan_songs(&base).unwrap();
+        let ids: Vec<&str> = songs.iter().map(|song| song.id.as_str()).collect();
+        assert_eq!(ids, vec!["ready", "failed", "recorded"]);
         let _ = fs::remove_dir_all(base);
     }
 

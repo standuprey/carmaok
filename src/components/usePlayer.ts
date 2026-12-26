@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { loadInstrumental, loadSubtitles, loadWords } from "@/components/playerBackend";
+import { loadInstrumental, loadOriginal, loadSubtitles, loadWords } from "@/components/playerBackend";
 import { parseSrt } from "@/lib/srt";
 import type { Cue, Song, WordTiming } from "@/lib/types";
 
@@ -7,7 +7,7 @@ function message(error: unknown): string {
   return typeof error === "string" ? error : error instanceof Error ? error.message : "Something went wrong";
 }
 
-export function usePlayer(song: Song | null) {
+export function usePlayer(song: Song | null, withVocals = false) {
   const [playing, setPlaying] = useState(false);
   const [position, setPosition] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -33,7 +33,11 @@ export function usePlayer(song: Song | null) {
     let loadedAudio: HTMLAudioElement | null = null;
     let objectUrl: string | null = null;
 
-    Promise.all([loadSubtitles(songId), loadInstrumental(songId), loadWords(songId).catch(() => null)])
+    Promise.all([
+      loadSubtitles(songId),
+      withVocals ? loadOriginal(songId) : loadInstrumental(songId),
+      loadWords(songId).catch(() => null),
+    ])
       .then(([srt, bytes, loadedWords]) => {
         if (cancelled) return;
         setCues(parseSrt(srt));
@@ -71,7 +75,7 @@ export function usePlayer(song: Song | null) {
       if (audioRef.current === loadedAudio) audioRef.current = null;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [songId, songDuration]);
+  }, [songId, songDuration, withVocals]);
 
   useEffect(() => {
     if (!playing) return;

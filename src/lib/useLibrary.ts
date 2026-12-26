@@ -3,12 +3,17 @@ import {
   addYoutube,
   importStatus,
   initApp,
+  recordingSlug as recordingSlugBackend,
   removeSong as removeSongBackend,
+  retryAllFailed as retryAllFailedBackend,
   retryConversion,
+  retryStatus,
   scanLibrary,
+  startSongRecording,
+  stopSongRecording,
   updateSong as updateSongBackend,
 } from "@/lib/backend";
-import type { ImportProgress, Song } from "@/lib/types";
+import type { ImportProgress, RetryProgress, Song } from "@/lib/types";
 
 function message(error: unknown): string {
   return typeof error === "string" ? error : error instanceof Error ? error.message : "Something went wrong";
@@ -17,12 +22,15 @@ function message(error: unknown): string {
 export function useLibrary() {
   const [songs, setSongs] = useState<Song[]>([]);
   const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
+  const [retryProgress, setRetryProgress] = useState<RetryProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [recordingSlug, setRecordingSlug] = useState<string | null>(null);
   const mounted = useRef(true);
 
   const converting = useMemo(() => songs.some((song) => song.status === "converting"), [songs]);
   const importing = importProgress?.active ?? false;
+  const retrying = retryProgress?.active ?? false;
   const selectedSong = songs.find((song) => song.id === selectedId) ?? null;
 
   useEffect(() => {
@@ -34,13 +42,18 @@ export function useLibrary() {
       .catch((err) => {
         if (mounted.current) setError(message(err));
       });
+    recordingSlugBackend()
+      .then((slug) => {
+        if (mounted.current) setRecordingSlug(slug);
+      })
+      .catch(() => {});
     return () => {
       mounted.current = false;
     };
   }, []);
 
   useEffect(() => {
-    if (!converting && !importing) return;
+    if (!converting && !importing && !retrying) return;
     let cancelled = false;
     const timer = window.setInterval(() => {
       scanLibrary()
@@ -55,7 +68,7 @@ export function useLibrary() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [converting, importing]);
+  }, [converting, importing, retrying]);
 
   useEffect(() => {
     if (!importing) return;
@@ -81,6 +94,30 @@ export function useLibrary() {
     };
   }, [importing]);
 
+  useEffect(() => {
+    if (!retrying) return;
+    let cancelled = false;
+    const tick = () => {
+      retryStatus()
+        .then((status) => {
+          if (cancelled || !mounted.current) return;
+          setRetryProgress(status.active || status.error ? status : null);
+          return scanLibrary().then((loaded) => {
+            if (!cancelled && mounted.current) setSongs(loaded);
+          });
+        })
+        .catch((err) => {
+          if (!cancelled && mounted.current) setError(message(err));
+        });
+    };
+    const timer = window.setInterval(tick, 500);
+    tick();
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [retrying]);
+
   const addYoutubeUrl = useCallback(async (url: string): Promise<string | null> => {
     setError(null);
     try {
@@ -92,10 +129,44 @@ export function useLibrary() {
     }
   }, []);
 
+  const toggleRecording = useCallback(async (song: Song) => {
+    setError(null);
+    if (recordingSlug === song.id) {
+      try {
+        const updated = await stopSongRecording();
+        setSongs(updated);
+      } catch (err) {
+        setError(message(err));
+      } finally {
+        setRecordingSlug(null);
+      }
+      return;
+    }
+    if (recordingSlug !== null) return;
+    try {
+      await startSongRecording(song.id);
+      setRecordingSlug(song.id);
+    } catch (err) {
+      setError(message(err));
+    }
+  }, [recordingSlug]);
+
   const retrySong = useCallback(async (song: Song) => {
     setError(null);
     try {
       setSongs(await retryConversion(song.id));
+    } catch (err) {
+      setError(message(err));
+    }
+  }, []);
+
+  const retryAllFailed = useCallback(async () => {
+    setError(null);
+    try {
+      const updated = await retryAllFailedBackend();
+      setSongs(updated);
+      const status = await retryStatus();
+      if (status.active) setRetryProgress(status);
     } catch (err) {
       setError(message(err));
     }
@@ -145,10 +216,15 @@ export function useLibrary() {
     converting,
     importing,
     importProgress,
+    retrying,
+    retryProgress,
     error,
     selectedSong,
+    recordingSlug,
+    toggleRecording,
     addYoutubeUrl,
     retrySong,
+    retryAllFailed,
     editSong,
     deleteSong,
     removeSong,

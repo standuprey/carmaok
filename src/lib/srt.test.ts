@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { activeCue, parseSrt } from "@/lib/srt";
+import { activeCue, parseSrt, upcomingCue } from "@/lib/srt";
 
 describe("parseSrt", () => {
   it("parses comma timestamps, multi-line cues and text", () => {
@@ -50,6 +50,31 @@ bad timing
 Ignored
 `);
     expect(cues).toEqual([{ start: 10.25, end: 12, text: "Dot separator" }]);
+  });
+});
+
+describe("upcomingCue", () => {
+  const cues = [
+    { start: 2, end: 4, text: "First" },
+    { start: 10, end: 12, text: "Second" },
+  ];
+
+  it("returns the next cue up to 800ms before it starts", () => {
+    expect(upcomingCue(cues, 1.2)?.text).toBe("First");
+    expect(upcomingCue(cues, 1.19)).toBeNull();
+    expect(upcomingCue(cues, 9.2)?.text).toBe("Second");
+    expect(upcomingCue(cues, 9.19)).toBeNull();
+    expect(upcomingCue(cues, 2.5)).toBeNull();
+    expect(upcomingCue(cues, 50)).toBeNull();
+  });
+
+  it("follows subtitle order instead of jumping to a mis-timed later cue", () => {
+    const cues = [
+      { start: 1, end: 2, text: "First" },
+      { start: 10, end: 11, text: "Later lyric" },
+      { start: 2.4, end: 3, text: "Mis-timed cue from late in the song" },
+    ];
+    expect(upcomingCue(cues, 2.2)).toBeNull();
   });
 });
 
