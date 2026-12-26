@@ -1,11 +1,11 @@
 [package]
-name = "carmaok"
+name = "carmaoke"
 version = "0.1.0"
-description = "carmaok desktop interface prototype"
+description = "carmaoke desktop interface prototype"
 edition = "2021"
 
 [lib]
-name = "carmaok_lib"
+name = "carmaoke_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

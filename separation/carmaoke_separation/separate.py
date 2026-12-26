@@ -62,7 +62,7 @@ def separate(
     if not input_path.is_file():
         raise SeparationError(f"Recording not found: {input_path}")
     output_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="carmaok-separation-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="carmaoke-separation-") as tmp:
         work = Path(tmp)
         command = [
             demucs,

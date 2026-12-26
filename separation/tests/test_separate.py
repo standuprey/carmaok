@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from carmaok_separation import SeparationError, separate
+from carmaoke_separation import SeparationError, separate
 
 FAKE_DEMUCS = """#!/bin/sh
 out=""
@@ -95,7 +95,7 @@ class SeparateTests(unittest.TestCase):
             [
                 sys.executable,
                 "-m",
-                "carmaok_separation",
+                "carmaoke_separation",
                 str(self.input),
                 str(self.output),
             ],

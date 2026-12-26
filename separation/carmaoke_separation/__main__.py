@@ -6,7 +6,7 @@ from .separate import SeparationError, separate
 
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
-        print("Usage: python -m carmaok_separation <original.wav> <song_dir>", file=sys.stderr)
+        print("Usage: python -m carmaoke_separation <original.wav> <song_dir>", file=sys.stderr)
         return 2
     def emit(value: int) -> None:
         print(f"PROGRESS {value}", flush=True)

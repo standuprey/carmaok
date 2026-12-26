@@ -1,10 +1,12 @@
-mod capture;
+mod bridge;
 mod convert;
+mod import;
 mod library;
+mod settings;
 mod store;
 mod transcribe;
+mod youtube;
 
-use capture::AppState;
 use convert::ConversionState;
 use library::Song;
 use std::path::Path;
@@ -12,7 +14,15 @@ use tauri::State;
 
 fn read_subtitles_at(base: &Path, slug: &str) -> Result<String, String> {
     let path = store::subtitles_path(base, slug)?;
-    std::fs::read_to_string(&path).map_err(|e| format!("Could not load subtitles: {e}"))
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("Could not load subtitles: {e}"))?;
+    let vocals = store::song_dir(base, slug)?.join("vocals.wav");
+    if vocals.exists() {
+        if let Some(repaired) = transcribe::repair_subtitle_start(&text, Path::new("ffmpeg"), &vocals) {
+            let _ = store::write_subtitles(base, slug, &repaired);
+            return Ok(repaired);
+        }
+    }
+    Ok(text)
 }
 
 fn read_instrumental_at(base: &Path, slug: &str) -> Result<Vec<u8>, String> {
@@ -35,29 +45,57 @@ fn scan_library() -> Result<Vec<Song>, String> {
 }
 
 #[tauri::command]
-fn check_capture() -> Result<(), String> {
-    capture::check_capture()
+fn add_youtube(
+    url: String,
+    import_state: State<'_, import::ImportState>,
+    conversion_state: State<'_, ConversionState>,
+) -> Result<import::ImportProgress, String> {
+    if import::progress(&import_state).active {
+        return Err("A YouTube import is already in progress".to_string());
+    }
+    let normalized = library::normalize_youtube_url(&url)?
+        .ok_or_else(|| "Enter a YouTube URL".to_string())?;
+    let entries = if import::is_playlist_url(&normalized) {
+        import::fetch_playlist(&normalized)?
+    } else {
+        let title = youtube::fetch_title(&normalized)?;
+        vec![import::ImportEntry {
+            title,
+            url: normalized,
+        }]
+    };
+    let base = library::data_dir()?;
+    library::init(&base)?;
+    import::start_import(
+        base,
+        entries,
+        import_state.inner().clone(),
+        conversion_state.inner().clone(),
+    );
+    Ok(import::progress(&import_state))
 }
 
 #[tauri::command]
-fn start_recording(state: State<'_, AppState>) -> Result<(), String> {
-    let base = library::data_dir()?;
-    capture::start_recording(&base, &state)
+fn import_status(state: State<'_, import::ImportState>) -> import::ImportProgress {
+    import::progress(&state)
 }
 
 #[tauri::command]
-fn stop_recording(state: State<'_, AppState>) -> Result<(), String> {
-    let base = library::data_dir()?;
-    capture::stop_recording(&base, &state)
+fn youtube_bridge_port() -> u16 {
+    bridge::port()
 }
 
 #[tauri::command]
-fn convert_recording(
-    name: String,
-    state: State<'_, ConversionState>,
-) -> Result<Vec<Song>, String> {
-    let base = library::data_dir()?;
-    convert::convert_recording(&base, &name, &state)
+fn get_settings() -> Result<settings::AppSettings, String> {
+    settings::get_app_settings()
+}
+
+#[tauri::command]
+fn save_settings(
+    openrouter_api_key: String,
+    ytdlp_cookies_browser: String,
+) -> Result<settings::AppSettings, String> {
+    settings::save_app_settings(&openrouter_api_key, &ytdlp_cookies_browser)
 }
 
 #[tauri::command]
@@ -70,15 +108,32 @@ fn retry_conversion(
 }
 
 #[tauri::command]
+fn update_song(
+    slug: String,
+    name: String,
+    youtube_url: Option<String>,
+) -> Result<Vec<Song>, String> {
+    let base = library::data_dir()?;
+    library::update_song(&base, &slug, &name, youtube_url.as_deref())
+}
+
+#[tauri::command]
 fn remove_song(slug: String, state: State<'_, ConversionState>) -> Result<Vec<Song>, String> {
     let base = library::data_dir()?;
     convert::remove_song(&base, &slug, &state)
 }
 
 #[tauri::command]
-fn discard_recording() -> Result<(), String> {
+fn song_words(slug: String) -> Result<Option<Vec<transcribe::WordTiming>>, String> {
     let base = library::data_dir()?;
-    capture::discard_recording(&base)
+    let path = store::song_dir(&base, &slug)?.join("words.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    let words = serde_json::from_str::<Vec<transcribe::WordTiming>>(&text).map_err(|err| {
+        format!("Could not read word timings: {err}")
+    })?;
+    Ok(Some(words))
 }
 
 #[tauri::command]
@@ -95,26 +150,33 @@ fn song_instrumental(slug: String) -> Result<tauri::ipc::Response, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if let Err(message) = bridge::start() {
+        eprintln!("carmaoke: {message}");
+    }
+    if let Err(message) = convert::install_separation(&convert::SeparationRunner::from_env()) {
+        eprintln!("carmaoke: {message}");
+        std::process::exit(1);
+    }
     tauri::Builder::default()
-        .manage(AppState {
-            child: std::sync::Mutex::new(None),
-        })
         .manage(ConversionState::default())
+        .manage(import::ImportState::default())
         .invoke_handler(tauri::generate_handler![
             init_app,
             scan_library,
-            check_capture,
-            start_recording,
-            stop_recording,
-            convert_recording,
+            add_youtube,
+            import_status,
+            youtube_bridge_port,
+            get_settings,
+            save_settings,
             retry_conversion,
+            update_song,
             remove_song,
-            discard_recording,
             song_subtitles,
+            song_words,
             song_instrumental
         ])
         .run(tauri::generate_context!())
-        .expect("error while running carmaok");
+        .expect("error while running carmaoke");
 }
 
 #[cfg(test)]
@@ -124,7 +186,7 @@ mod tests {
 
     #[test]
     fn reads_song_subtitles_and_instrumental_without_leaving_the_song_folder() {
-        let base = std::env::temp_dir().join(format!("carmaok_assets_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("carmaoke_assets_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let dir = base.join("songs/my-song");
         fs::create_dir_all(&dir).unwrap();

@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    carmaok_lib::run()
+    carmaoke_lib::run()
 }

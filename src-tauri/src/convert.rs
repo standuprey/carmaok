@@ -18,7 +18,7 @@ pub struct SeparationRunner {
 
 impl SeparationRunner {
     pub fn from_env() -> Self {
-        let separation_dir = std::env::var("CARMAOK_SEPARATION_DIR")
+        let separation_dir = std::env::var("CARMAOKE_SEPARATION_DIR")
             .ok()
             .filter(|value| !value.trim().is_empty())
             .map(PathBuf::from)
@@ -45,9 +45,52 @@ impl ConversionRunner {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ConversionState {
     running: Arc<Mutex<bool>>,
+}
+
+pub fn is_busy(state: &ConversionState) -> bool {
+    state.running.lock().map(|guard| *guard).unwrap_or(false)
+}
+
+pub fn wait_until_idle(state: &ConversionState) {
+    while is_busy(state) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+pub fn convert_song(
+    base: &Path,
+    slug: &str,
+    state: &ConversionState,
+) -> Result<Vec<Song>, String> {
+    convert_song_with(base, slug, state, &ConversionRunner::from_env())
+}
+
+pub fn convert_song_with(
+    base: &Path,
+    slug: &str,
+    state: &ConversionState,
+    runner: &ConversionRunner,
+) -> Result<Vec<Song>, String> {
+    let mut guard = lock_idle(state)?;
+    let songs = library::scan_songs(base)?;
+    let song = songs
+        .iter()
+        .find(|song| song.id == slug)
+        .ok_or_else(|| "Song not found".to_string())?;
+    if song.status == "converting" {
+        return Err("A conversion is already in progress".to_string());
+    }
+    if !store::original_path(base, slug)?.exists() {
+        return Err("The original recording is missing".to_string());
+    }
+    store::set_status(base, slug, "converting", None)?;
+    *guard = true;
+    drop(guard);
+    spawn_conversion(base, slug, state, runner.clone());
+    library::scan_songs(base)
 }
 
 pub fn recover_interrupted(base: &Path) -> Result<(), String> {
@@ -126,6 +169,31 @@ fn run_conversion(runner: &ConversionRunner, base: &Path, slug: &str) -> Result<
     Ok(())
 }
 
+pub fn install_separation(runner: &SeparationRunner) -> Result<(), String> {
+    let status = Command::new(&runner.poetry)
+        .args(["install", "--no-interaction"])
+        .current_dir(&runner.separation_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                "Poetry was not found on PATH. Install Poetry to set up the separation environment."
+                    .to_string()
+            } else {
+                format!("could not run poetry install: {err}")
+            }
+        })?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(match status.code() {
+        Some(code) => format!("poetry install failed with code {code}"),
+        None => "poetry install was interrupted".to_string(),
+    })
+}
+
 fn parse_progress_line(line: &str) -> Option<u8> {
     let value = line.strip_prefix("PROGRESS ")?.trim().parse::<u8>().ok()?;
     Some(value.min(100))
@@ -138,7 +206,7 @@ fn separate(runner: &SeparationRunner, base: &Path, slug: &str) -> Result<(), St
         .arg("run")
         .arg("python")
         .arg("-m")
-        .arg("carmaok_separation")
+        .arg("carmaoke_separation")
         .arg(&original)
         .arg(&song_dir)
         .current_dir(&runner.separation_dir)
@@ -200,22 +268,16 @@ fn separate(runner: &SeparationRunner, base: &Path, slug: &str) -> Result<(), St
     Ok(())
 }
 
-pub fn convert_recording(
-    base: &Path,
-    name: &str,
-    state: &ConversionState,
-) -> Result<Vec<Song>, String> {
-    convert_recording_with(base, name, state, &ConversionRunner::from_env())
-}
-
+#[cfg(test)]
 pub fn convert_recording_with(
     base: &Path,
     name: &str,
+    youtube_url: Option<&str>,
     state: &ConversionState,
     runner: &ConversionRunner,
 ) -> Result<Vec<Song>, String> {
     let mut guard = lock_idle(state)?;
-    let songs = library::convert(base, name)?;
+    let songs = library::convert_with_youtube(base, name, youtube_url)?;
     let trimmed = name.trim();
     let slug = songs
         .iter()
@@ -297,7 +359,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "carmaok_convert_{label}_{}_{}",
+            "carmaoke_convert_{label}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -307,10 +369,12 @@ mod tests {
     }
 
     fn write_script(path: &Path, body: &str) {
-        fs::write(path, body).unwrap();
-        let mut perms = fs::metadata(path).unwrap().permissions();
+        let temp = path.with_extension("tmp");
+        fs::write(&temp, body).unwrap();
+        let mut perms = fs::metadata(&temp).unwrap().permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
+        fs::set_permissions(&temp, perms).unwrap();
+        fs::rename(&temp, path).unwrap();
     }
 
     fn fake_separation(dir: &Path) -> SeparationRunner {
@@ -342,6 +406,43 @@ exit 0
             poetry: script,
             separation_dir: dir.to_path_buf(),
         }
+    }
+
+    #[test]
+    fn install_runs_poetry_install_in_separation_dir() {
+        let dir = temp_base("install_ok");
+        let script = dir.join("poetry");
+        write_script(
+            &script,
+            r#"#!/bin/sh
+printf '%s|%s\n' "$*" "$PWD" > "$(dirname "$0")/install_call"
+exit 0
+"#,
+        );
+        let runner = SeparationRunner {
+            poetry: script,
+            separation_dir: dir.clone(),
+        };
+        install_separation(&runner).unwrap();
+        let call = fs::read_to_string(dir.join("install_call")).unwrap();
+        let expected_dir = fs::canonicalize(&dir).unwrap();
+        assert_eq!(
+            call.trim(),
+            format!("install --no-interaction|{}", expected_dir.display())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_reports_poetry_failure() {
+        let dir = temp_base("install_fail");
+        let runner = SeparationRunner {
+            poetry: PathBuf::from("/nonexistent/poetry"),
+            separation_dir: dir.clone(),
+        };
+        let err = install_separation(&runner).unwrap_err();
+        assert!(err.contains("Poetry was not found on PATH"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn fake_ffmpeg(dir: &Path) -> PathBuf {
@@ -468,15 +569,15 @@ exit 0
         let state = ConversionState::default();
 
         assert_eq!(
-            convert_recording_with(&base, "  ", &state, &runner).unwrap_err(),
+            convert_recording_with(&base, "  ", None, &state, &runner).unwrap_err(),
             "Song name is required"
         );
-        let songs = convert_recording_with(&base, "My Song", &state, &runner).unwrap();
+        let songs = convert_recording_with(&base, "My Song", None, &state, &runner).unwrap();
         assert_eq!(songs.len(), 1);
         assert_eq!(songs[0].status, "converting");
         let working = wait_for_progress(&base, "my-song", 40);
         assert_eq!(working.status, "converting");
-        assert!(convert_recording_with(&base, "Other Song", &state, &runner)
+        assert!(convert_recording_with(&base, "Other Song", None, &state, &runner)
             .unwrap_err()
             .contains("already in progress"));
         assert!(retry_conversion_with(&base, "my-song", &state, &runner).is_err());
@@ -517,7 +618,7 @@ exit 0
         fs::write(dir.join("fail"), b"1").unwrap();
         let state = ConversionState::default();
 
-        convert_recording_with(&base, "My Song", &state, &runner).unwrap();
+        convert_recording_with(&base, "My Song", None, &state, &runner).unwrap();
         let failed = wait_for_status(&base, "my-song", "failed");
         assert_eq!(
             failed.error.as_deref(),
@@ -552,7 +653,7 @@ exit 0
         fs::write(dir.join("missing"), b"1").unwrap();
         let state = ConversionState::default();
 
-        convert_recording_with(&base, "Neon Rain", &state, &runner).unwrap();
+        convert_recording_with(&base, "Neon Rain", None, &state, &runner).unwrap();
         let failed = wait_for_status(&base, "neon-rain", "failed");
         assert!(failed
             .error
@@ -607,7 +708,7 @@ exit 0
         runner.transcription.api_key = None;
         let state = ConversionState::default();
 
-        convert_recording_with(&base, "My Song", &state, &runner).unwrap();
+        convert_recording_with(&base, "My Song", None, &state, &runner).unwrap();
         let failed = wait_for_status(&base, "my-song", "failed");
         assert_eq!(failed.error.as_deref(), Some("OPENROUTER_API_KEY is not set"));
         assert_eq!(stt.calls(), 0);
@@ -654,7 +755,7 @@ exit 0
         stt.set_response(Ok(json!({ "text": "Hello" })));
         let state = ConversionState::default();
 
-        convert_recording_with(&base, "My Song", &state, &runner).unwrap();
+        convert_recording_with(&base, "My Song", None, &state, &runner).unwrap();
         let failed = wait_for_status(&base, "my-song", "failed");
         assert!(failed
             .error
@@ -689,7 +790,7 @@ exit 0
         ));
         let state = ConversionState::default();
 
-        convert_recording_with(&base, "My Song", &state, &runner).unwrap();
+        convert_recording_with(&base, "My Song", None, &state, &runner).unwrap();
         let failed = wait_for_status(&base, "my-song", "failed");
         assert_eq!(
             failed.error.as_deref(),
@@ -728,7 +829,7 @@ exit 0
         fs::write(dir.join("hold_ffmpeg"), b"1").unwrap();
         let state = ConversionState::default();
 
-        convert_recording_with(&base, "My Song", &state, &runner).unwrap();
+        convert_recording_with(&base, "My Song", None, &state, &runner).unwrap();
         wait_for_progress(&base, "my-song", 40);
         fs::remove_file(dir.join("hold")).unwrap();
         for _ in 0..200 {

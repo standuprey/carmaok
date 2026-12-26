@@ -79,6 +79,34 @@ pub fn set_progress(base: &Path, slug: &str, percent: u8) -> Result<(), String> 
     write_song(&dir, &path, &value)
 }
 
+pub fn set_details(
+    base: &Path,
+    slug: &str,
+    name: &str,
+    youtube_url: Option<&str>,
+) -> Result<(), String> {
+    let dir = song_dir(base, slug)?;
+    let path = dir.join("song.json");
+    let text = fs::read_to_string(&path).map_err(|e| format!("Could not read song details: {e}"))?;
+    let mut value: Value =
+        serde_json::from_str(&text).map_err(|e| format!("Could not parse song details: {e}"))?;
+    {
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| "Song details are invalid".to_string())?;
+        object.insert("name".to_string(), Value::String(name.to_string()));
+        match youtube_url {
+            Some(url) => {
+                object.insert("youtubeUrl".to_string(), Value::String(url.to_string()));
+            }
+            None => {
+                object.remove("youtubeUrl");
+            }
+        }
+    }
+    write_song(&dir, &path, &value)
+}
+
 fn write_song(dir: &Path, path: &Path, value: &Value) -> Result<(), String> {
     let body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     let temp = dir.join("song.json.tmp");
@@ -104,7 +132,7 @@ mod tests {
 
     #[test]
     fn updates_status_and_error_without_dropping_song_fields() {
-        let dir = std::env::temp_dir().join(format!("carmaok_store_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("carmaoke_store_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let base = dir.join("data");
         fs::create_dir_all(base.join("songs/my-song")).unwrap();

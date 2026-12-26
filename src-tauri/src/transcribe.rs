@@ -3,12 +3,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::store;
 
-pub const DEFAULT_STT_MODEL: &str = "openai/whisper-large-v3";
+pub const DEFAULT_STT_MODEL: &str = "inworld/inworld-stt-1.5";
 pub const OPENROUTER_TRANSCRIPTIONS_URL: &str = "https://openrouter.ai/api/v1/audio/transcriptions";
+
 pub const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
 
 pub trait SpeechToText: Send + Sync {
@@ -65,6 +67,8 @@ impl SpeechToText for CurlSpeechToText {
             .arg("response_format=verbose_json")
             .arg("--form-string")
             .arg("timestamp_granularities[]=segment")
+            .arg("--form-string")
+            .arg("timestamp_granularities[]=word")
             .arg("-F")
             .arg(format!("file=@{}", audio.display()))
             .arg(&self.endpoint)
@@ -99,12 +103,12 @@ pub struct TranscribeRunner {
 
 impl TranscribeRunner {
     pub fn from_env() -> Self {
-        let model = std::env::var("CARMAOK_STT_MODEL")
+        let model = std::env::var("CARMAOKE_STT_MODEL")
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_STT_MODEL.to_string());
-        let api_key = std::env::var("OPENROUTER_API_KEY").ok();
+        let api_key = crate::settings::api_key();
         Self {
             ffmpeg: PathBuf::from("ffmpeg"),
             api_key,
@@ -124,7 +128,176 @@ pub fn format_timestamp(seconds: f64) -> String {
     format!("{hours:02}:{minutes:02}:{secs:02},{millis:03}")
 }
 
+const MAX_CUE_CHARS: usize = 90;
+const MAX_CUE_WORDS: usize = 18;
+
+fn split_clauses(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut clauses = Vec::new();
+    let mut current = String::new();
+    for (index, ch) in chars.iter().enumerate() {
+        current.push(*ch);
+        let next_is_space = chars.get(index + 1).map(|next| next.is_whitespace()).unwrap_or(true);
+        if matches!(ch, ',' | ';') && next_is_space {
+            let clause = current.trim();
+            if !clause.is_empty() {
+                clauses.push(clause.to_string());
+            }
+            current.clear();
+        }
+    }
+    let tail = current.trim();
+    if !tail.is_empty() {
+        clauses.push(tail.to_string());
+    }
+    clauses
+}
+
+fn split_words(text: &str, max_chars: usize, max_words: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut line = String::new();
+    let mut words = 0usize;
+    for word in text.split_whitespace() {
+        let candidate_len = if line.is_empty() {
+            word.chars().count()
+        } else {
+            line.chars().count() + 1 + word.chars().count()
+        };
+        if !line.is_empty() && (candidate_len > max_chars || words >= max_words) {
+            chunks.push(std::mem::take(&mut line));
+            words = 0;
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+        words += 1;
+    }
+    if !line.is_empty() {
+        chunks.push(line);
+    }
+    chunks
+}
+
+fn split_long_text(text: &str) -> Vec<String> {
+    let mut cues = Vec::new();
+    for clause in split_clauses(text) {
+        if clause.chars().count() <= MAX_CUE_CHARS && clause.split_whitespace().count() <= MAX_CUE_WORDS {
+            cues.push(clause);
+        } else {
+            cues.extend(split_words(&clause, MAX_CUE_CHARS, MAX_CUE_WORDS));
+        }
+    }
+    cues
+}
+
+pub fn split_cue_text(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.chars().count() <= MAX_CUE_CHARS && trimmed.split_whitespace().count() <= MAX_CUE_WORDS {
+        return vec![trimmed.to_string()];
+    }
+    let mut phrases: Vec<String> = Vec::new();
+    for raw_line in trimmed.split('\n') {
+        for part in raw_line.split("  ") {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let chars: Vec<char> = part.chars().collect();
+            let mut current = String::new();
+            for (index, ch) in chars.iter().enumerate() {
+                current.push(*ch);
+                let next_is_space = chars.get(index + 1).map(|next| next.is_whitespace()).unwrap_or(true);
+                if matches!(ch, '.' | '!' | '?' | ';') && next_is_space {
+                    let sentence = current.trim();
+                    if !sentence.is_empty() {
+                        phrases.push(sentence.to_string());
+                    }
+                    current.clear();
+                }
+            }
+            let tail = current.trim();
+            if !tail.is_empty() {
+                phrases.push(tail.to_string());
+            }
+        }
+    }
+    let mut chunks = Vec::new();
+    for phrase in phrases {
+        if phrase.chars().count() <= MAX_CUE_CHARS && phrase.split_whitespace().count() <= MAX_CUE_WORDS {
+            chunks.push(phrase);
+        } else {
+            chunks.extend(split_long_text(&phrase));
+        }
+    }
+    chunks
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WordTiming {
+    pub word: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+pub fn extract_word_timings(response: &Value, offset: f64) -> Vec<WordTiming> {
+    let Some(entries) = response.get("words").and_then(|value| value.as_array()) else {
+        return Vec::new();
+    };
+    let mut words = Vec::new();
+    for entry in entries {
+        let Some(word) = entry
+            .get("word")
+            .or_else(|| entry.get("text"))
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+        else {
+            continue;
+        };
+        let Some(start) = entry.get("start").and_then(|value| value.as_f64()) else {
+            continue;
+        };
+        let Some(end) = entry.get("end").and_then(|value| value.as_f64()) else {
+            continue;
+        };
+        if end < start {
+            continue;
+        }
+        words.push(WordTiming {
+            word: word.to_string(),
+            start: start + offset,
+            end: end + offset,
+        });
+    }
+    words
+}
+
+#[cfg(test)]
 pub fn build_srt(response: &Value) -> Result<String, String> {
+    build_srt_with_offset(response, 0.0)
+}
+
+#[cfg(test)]
+pub fn build_srt_with_offset(response: &Value, offset: f64) -> Result<String, String> {
+    build_srt_with_words(response, &[], offset)
+}
+
+fn normalize_word_key(word: &str) -> String {
+    word.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '\'')
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
+pub fn build_srt_with_words(
+    response: &Value,
+    words: &[WordTiming],
+    offset: f64,
+) -> Result<String, String> {
     let segments = response
         .get("segments")
         .and_then(|value| value.as_array())
@@ -133,9 +306,9 @@ pub fn build_srt(response: &Value) -> Result<String, String> {
             "Transcription failed: OpenRouter response did not contain subtitle segments"
                 .to_string()
         })?;
-    let mut cues = Vec::with_capacity(segments.len());
+    let mut entries: Vec<(f64, f64, String)> = Vec::with_capacity(segments.len());
     for (index, segment) in segments.iter().enumerate() {
-        let start = segment
+        let mut start = segment
             .get("start")
             .and_then(|value| value.as_f64())
             .ok_or_else(|| {
@@ -144,7 +317,7 @@ pub fn build_srt(response: &Value) -> Result<String, String> {
                     index + 1
                 )
             })?;
-        let end = segment
+        let mut end = segment
             .get("end")
             .and_then(|value| value.as_f64())
             .ok_or_else(|| {
@@ -153,6 +326,8 @@ pub fn build_srt(response: &Value) -> Result<String, String> {
                     index + 1
                 )
             })?;
+        start += offset;
+        end += offset;
         let text = segment
             .get("text")
             .and_then(|value| value.as_str())
@@ -163,15 +338,177 @@ pub fn build_srt(response: &Value) -> Result<String, String> {
                 )
             })?
             .trim();
-        cues.push(format!(
-            "{}\n{} --> {}\n{}",
-            index + 1,
-            format_timestamp(start),
-            format_timestamp(end),
-            text
-        ));
+        let chunks = split_cue_text(text);
+        if chunks.is_empty() {
+            continue;
+        }
+        let weights: Vec<usize> = chunks
+            .iter()
+            .map(|chunk| {
+                chunk
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .count()
+                    .max(1)
+            })
+            .collect();
+        let total_weight: usize = weights.iter().sum::<usize>().max(1);
+        let span = (end - start).max(0.0);
+        let mut cursor = start;
+        for (chunk_index, chunk) in chunks.iter().enumerate() {
+            let share = span * weights[chunk_index] as f64 / total_weight as f64;
+            let piece_end = if chunk_index + 1 == chunks.len() {
+                end.max(cursor)
+            } else {
+                cursor + share
+            };
+            entries.push((cursor, piece_end, chunk.clone()));
+            cursor = piece_end;
+        }
     }
+    if !words.is_empty() {
+        let normalized: Vec<(String, &WordTiming)> = words
+            .iter()
+            .map(|word| (normalize_word_key(&word.word), word))
+            .filter(|(key, _)| !key.is_empty())
+            .collect();
+        let mut cursor = 0usize;
+        for entry in &mut entries {
+            let keys: Vec<String> = entry
+                .2
+                .split_whitespace()
+                .map(normalize_word_key)
+                .filter(|key| !key.is_empty())
+                .collect();
+            if keys.is_empty() {
+                continue;
+            }
+            let mut matched: Vec<&WordTiming> = Vec::new();
+            let mut probe = cursor;
+            let mut ok = true;
+            for key in &keys {
+                let mut found = None;
+                while probe < normalized.len() {
+                    let (candidate_key, timing) = &normalized[probe];
+                    probe += 1;
+                    if candidate_key == key {
+                        found = Some(*timing);
+                        break;
+                    }
+                }
+                match found {
+                    Some(timing) => {
+                        matched.push(timing);
+                        cursor = probe;
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && !matched.is_empty() {
+                let first_start = matched.first().unwrap().start;
+                let last_end = matched.last().unwrap().end;
+                if first_start >= 0.0 && last_end >= first_start {
+                    entry.0 = first_start;
+                    entry.1 = last_end;
+                }
+            }
+        }
+    }
+    let cues: Vec<String> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, (start, end, text))| {
+            format!(
+                "{}\n{} --> {}\n{}",
+                index + 1,
+                format_timestamp(*start),
+                format_timestamp(*end),
+                text
+            )
+        })
+        .collect();
     Ok(format!("{}\n", cues.join("\n\n")))
+}
+
+fn parse_timestamp(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let hours: f64 = parts[0].parse().ok()?;
+    let minutes: f64 = parts[1].parse().ok()?;
+    let seconds: f64 = parts[2].replace(',', ".").parse().ok()?;
+    Some(hours * 3600.0 + minutes * 60.0 + seconds)
+}
+
+fn parse_silence_value(line: &str, key: &str) -> Option<f64> {
+    let pos = line.find(key)?;
+    let rest = line[pos + key.len()..].trim_start();
+    let token = rest.split(|c: char| c.is_whitespace() || c == '|').next()?;
+    token.parse().ok()
+}
+
+pub fn detect_leading_silence(ffmpeg: &Path, audio: &Path) -> (f64, f64) {
+    let Ok(output) = Command::new(ffmpeg)
+        .args(["-hide_banner", "-nostats", "-i"])
+        .arg(audio)
+        .args(["-af", "silencedetect=noise=-35dB:d=0.3", "-f", "null", "-"])
+        .output()
+    else {
+        return (0.0, 0.0);
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut duration = 0.0;
+    for line in stderr.lines() {
+        if let Some(pos) = line.find("Duration: ") {
+            let rest = &line[pos + "Duration: ".len()..];
+            if let Some(token) = rest.split(',').next() {
+                if let Some(seconds) = parse_timestamp(token) {
+                    duration = seconds;
+                }
+            }
+            break;
+        }
+    }
+    let mut leading = false;
+    for line in stderr.lines() {
+        if let Some(start) = parse_silence_value(line, "silence_start:") {
+            leading = start <= 0.05;
+        } else if let Some(end) = parse_silence_value(line, "silence_end:") {
+            if leading {
+                let end = end.max(0.0);
+                if duration > 0.0 && end >= duration - 0.2 {
+                    return (0.0, duration);
+                }
+                return (end, duration);
+            }
+        }
+    }
+    (0.0, duration)
+}
+
+pub fn repair_subtitle_start(srt: &str, ffmpeg: &Path, vocals: &Path) -> Option<String> {
+    let timing_line = srt.lines().find(|line| line.contains("-->"))?;
+    let (start_raw, end_raw) = timing_line.split_once("-->")?;
+    let start = parse_timestamp(start_raw)?;
+    let end = parse_timestamp(end_raw)?;
+    if start > 0.05 {
+        return None;
+    }
+    let (offset, duration) = detect_leading_silence(ffmpeg, vocals);
+    if offset <= start + 0.2 || end <= offset + 0.2 {
+        return None;
+    }
+    if duration > 0.0 && offset >= duration - 0.2 {
+        return None;
+    }
+    let shifted = if offset > 0.15 { offset - 0.15 } else { offset };
+    let replacement = format!("{} --> {}", format_timestamp(shifted), end_raw.trim());
+    Some(srt.replacen(timing_line, &replacement, 1))
 }
 
 fn last_line(bytes: &[u8]) -> Option<String> {
@@ -206,6 +543,7 @@ pub fn transcribe_song(
     let _ = fs::remove_file(&temp_audio);
 
     let result = (|| -> Result<(), String> {
+        let offset = 0.0;
         let output = Command::new(&runner.ffmpeg)
             .arg("-y")
             .arg("-loglevel")
@@ -248,8 +586,19 @@ pub fn transcribe_song(
             ));
         }
         let response = runner.client.transcribe(&temp_audio, &runner.model, api_key)?;
-        let srt = build_srt(&response)?;
-        store::write_subtitles(base, slug, &srt)
+        let words = extract_word_timings(&response, offset);
+        let srt = build_srt_with_words(&response, &words, offset)?;
+        store::write_subtitles(base, slug, &srt)?;
+        let words_path = song_dir.join("words.json");
+        if words.is_empty() {
+            let _ = fs::remove_file(&words_path);
+        } else {
+            let body = serde_json::to_string(&words)
+                .map_err(|err| format!("Transcription failed: could not serialize word timings: {err}"))?;
+            fs::write(&words_path, body)
+                .map_err(|err| format!("Transcription failed: could not write word timings: {err}"))?;
+        }
+        Ok(())
     })();
 
     let _ = fs::remove_file(&temp_audio);
@@ -276,7 +625,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "carmaok_transcribe_{label}_{}_{}",
+            "carmaoke_transcribe_{label}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -291,10 +640,12 @@ mod tests {
     }
 
     fn write_script(path: &Path, body: &str) {
-        fs::write(path, body).unwrap();
-        let mut perms = fs::metadata(path).unwrap().permissions();
+        let temp = path.with_extension("tmp");
+        fs::write(&temp, body).unwrap();
+        let mut perms = fs::metadata(&temp).unwrap().permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
+        fs::set_permissions(&temp, perms).unwrap();
+        fs::rename(&temp, path).unwrap();
     }
 
     fn fake_ffmpeg(dir: &Path) -> PathBuf {
@@ -307,6 +658,14 @@ if [ -f "$dir/ffmpeg_fail" ]; then
   printf 'invalid audio stream' >&2
   exit 1
 fi
+case "$*" in
+  *silencedetect*)
+    if [ -f "$dir/silence_offset" ]; then
+      off=$(cat "$dir/silence_offset")
+      printf '  Duration: 00:04:00.00, start: 0.000000, bitrate: 1536 kb/s\n[silencedetect @ 0x1] silence_start: 0\n[silencedetect @ 0x1] silence_end: %s | silence_duration: %s\n' "$off" "$off" >&2
+    fi
+    exit 0;;
+esac
 for last; do :; done
 if [ -f "$dir/ffmpeg_size" ]; then
   bytes=$(cat "$dir/ffmpeg_size")
@@ -392,6 +751,42 @@ exit 0
     }
 
     #[test]
+    fn splits_long_segments_at_sentence_boundaries_without_cutting_sentences() {
+        let text = "I threw a wish in the well, don't ask me, I'll never tell. I looked at you as it fell, and now you're in my way. I traded my soul for a wish, pennies and diamonds for a kiss.";
+        let response = json!({
+            "segments": [{ "start": 6.0, "end": 30.0, "text": text }]
+        });
+        let srt = build_srt(&response).unwrap();
+        let blocks: Vec<&str> = srt.trim().split("\n\n").collect();
+        assert_eq!(blocks.len(), 3, "{srt}");
+        let texts: Vec<&str> = blocks.iter().map(|block| block.lines().nth(2).unwrap()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "I threw a wish in the well, don't ask me, I'll never tell.",
+                "I looked at you as it fell, and now you're in my way.",
+                "I traded my soul for a wish, pennies and diamonds for a kiss.",
+            ]
+        );
+        assert!(blocks[0].contains("00:00:06,000 -->"));
+        assert!(blocks.last().unwrap().contains("--> 00:00:30,000"));
+    }
+
+    #[test]
+    fn splits_double_space_separated_lyric_lines_without_breaking_phrases() {
+        let text = "I threw a wish in the well, don't ask me, I'll never tell  I looked at you as it fell, and now you're in my way  Hot night wind was blowing, where you think you're going baby?";
+        let chunks = split_cue_text(text);
+        assert_eq!(
+            chunks,
+            vec![
+                "I threw a wish in the well, don't ask me, I'll never tell",
+                "I looked at you as it fell, and now you're in my way",
+                "Hot night wind was blowing, where you think you're going baby?",
+            ]
+        );
+    }
+
+    #[test]
     fn rejects_missing_empty_and_malformed_segments() {
         for response in [
             json!({ "text": "Hello" }),
@@ -445,6 +840,69 @@ exit 0
     }
 
     #[test]
+    fn extracts_and_offsets_word_timings() {
+        let response = json!({
+            "words": [
+                { "word": "Hello", "start": 1.0, "end": 1.5 },
+                { "word": "  ", "start": 1.5, "end": 1.6 },
+                { "word": "world.", "start": 1.8, "end": 2.2 },
+                { "word": "bad", "start": 3.0, "end": 2.0 }
+            ]
+        });
+        let words = extract_word_timings(&response, 5.0);
+        assert_eq!(
+            words,
+            vec![
+                WordTiming { word: "Hello".to_string(), start: 6.0, end: 6.5 },
+                WordTiming { word: "world.".to_string(), start: 6.8, end: 7.2 },
+            ]
+        );
+    }
+
+    #[test]
+    fn aligns_cue_times_to_word_timestamps_instead_of_segment_start() {
+        let response = json!({
+            "segments": [
+                { "start": 0.0, "end": 14.96, "text": "Young man, there's no need to feel down." }
+            ]
+        });
+        let words = vec![
+            WordTiming { word: "Young".into(), start: 11.8, end: 12.0 },
+            WordTiming { word: "man,".into(), start: 12.1, end: 12.4 },
+            WordTiming { word: "there's".into(), start: 13.2, end: 13.5 },
+            WordTiming { word: "no".into(), start: 13.5, end: 13.7 },
+            WordTiming { word: "need".into(), start: 13.7, end: 14.0 },
+            WordTiming { word: "to".into(), start: 14.0, end: 14.2 },
+            WordTiming { word: "feel".into(), start: 14.2, end: 14.5 },
+            WordTiming { word: "down.".into(), start: 14.5, end: 14.9 },
+        ];
+        let srt = build_srt_with_words(&response, &words, 0.0).unwrap();
+        assert!(srt.starts_with("1\n00:00:11,800 --> 00:00:14,900\n"), "{srt}");
+    }
+
+    #[test]
+    fn repairs_existing_subtitles_that_start_at_zero_before_leading_silence() {
+        let dir = std::env::temp_dir().join(format!(
+            "carmaoke_repair_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("silence_offset"), "10.674").unwrap();
+        let ffmpeg = fake_ffmpeg(&dir);
+        let vocals = dir.join("vocals.wav");
+        fs::write(&vocals, b"vocals").unwrap();
+        let srt = "1\n00:00:00,000 --> 00:00:14,960\nYoung man\n\n2\n00:00:15,080 --> 00:00:18,680\nNext\n";
+        let repaired = repair_subtitle_start(srt, &ffmpeg, &vocals).unwrap();
+        assert!(repaired.starts_with("1\n00:00:10,524 --> 00:00:14,960\n"));
+        assert!(repaired.contains("00:00:15,080 --> 00:00:18,680"));
+        let started_later = "1\n00:00:05,000 --> 00:00:08,000\nHi\n";
+        assert!(repair_subtitle_start(started_later, &ffmpeg, &vocals).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rejects_transcoded_audio_over_upload_limit_and_cleans_temp() {
         let (base, slug) = temp_song("limit");
         let dir = base.parent().unwrap().to_path_buf();
@@ -480,7 +938,7 @@ exit 0
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "carmaok_curl_{}_{}",
+            "carmaoke_curl_{}_{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -570,7 +1028,7 @@ exit 0
         let addr = listener.local_addr().unwrap();
         let _ = listener.set_nonblocking(true);
         let dir = std::env::temp_dir().join(format!(
-            "carmaok_curl_err_{}_{}",
+            "carmaoke_curl_err_{}_{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

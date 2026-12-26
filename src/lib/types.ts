@@ -7,6 +7,7 @@ export interface Song {
   duration: number;
   error?: string;
   progress?: number;
+  youtubeUrl?: string;
 }
 
 export interface Cue {
@@ -15,4 +16,22 @@ export interface Cue {
   text: string;
 }
 
-export type View = "library" | "player";
+
+export interface ImportProgress {
+  active: boolean;
+  total: number;
+  completed: number;
+  current?: string | null;
+  error?: string | null;
+}
+
+export interface AppSettings {
+  openrouterApiKey: string;
+  ytdlpCookiesBrowser: string;
+}
+
+export interface WordTiming {
+  word: string;
+  start: number;
+  end: number;
+}

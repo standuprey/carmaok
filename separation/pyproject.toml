@@ -1,13 +1,17 @@
 [tool.poetry]
-name = "carmaok-separation"
+name = "carmaoke-separation"
 version = "0.1.0"
 description = "Separate a song recording into vocals and instrumental stems with htdemucs_ft"
-authors = ["carmaok"]
-packages = [{ include = "carmaok_separation" }]
+authors = ["carmaoke"]
+packages = [{ include = "carmaoke_separation" }]
 
 [tool.poetry.dependencies]
 python = ">=3.12,<4.0"
 demucs = "^4.0.1"
+numpy = [
+    { version = ">=1.26,<2", markers = "sys_platform == 'darwin' and platform_machine == 'x86_64'" },
+    { version = ">=1.26,<3", markers = "sys_platform != 'darwin' or platform_machine != 'x86_64'" },
+]
 
 [build-system]
 requires = ["poetry-core>=1.0.0"]

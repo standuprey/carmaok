@@ -1,5 +1,6 @@
-import { Loader2 } from "lucide-react";
+import { Loader2, Pencil } from "lucide-react";
 import SongActions from "@/components/SongActions";
+import { Button } from "@/components/ui/button";
 import { formatTime } from "@/lib/utils";
 import type { Song } from "@/lib/types";
 
@@ -7,6 +8,7 @@ interface SongRowProps {
   song: Song;
   converting: boolean;
   onRetry: (song: Song) => void;
+  onEdit: (song: Song) => void;
   onRemove: (song: Song) => void;
   onOpen: (song: Song) => void;
 }
@@ -18,7 +20,7 @@ const STATUS_LABELS: Record<Song["status"], string> = {
   recorded: "Recorded",
 };
 
-export default function SongRow({ song, converting, onRetry, onRemove, onOpen }: SongRowProps) {
+export default function SongRow({ song, converting, onRetry, onEdit, onRemove, onOpen }: SongRowProps) {
   const ready = song.status === "ready";
   return (
     <div
@@ -36,24 +38,24 @@ export default function SongRow({ song, converting, onRetry, onRemove, onOpen }:
       <div className="min-w-0">
         <div className="flex items-center gap-2">
           <span className="truncate font-medium">{song.name}</span>
-          <span
-            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-              song.status === "ready"
-                ? "bg-primary/15 text-primary"
-                : song.status === "failed"
+          {song.status !== "ready" ? (
+            <span
+              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                song.status === "failed"
                   ? "bg-destructive/15 text-destructive"
                   : "bg-secondary text-muted-foreground"
-            }`}
-          >
-            {song.status === "converting" && song.progress != null
-              ? `Converting ${song.progress}%`
-              : STATUS_LABELS[song.status]}
-          </span>
+              }`}
+            >
+              {song.status === "converting" && song.progress != null
+                ? `Converting ${song.progress}%`
+                : STATUS_LABELS[song.status]}
+            </span>
+          ) : null}
         </div>
         {song.status === "failed" && song.error ? (
           <p className="mt-1 text-xs text-destructive">{song.error}</p>
         ) : null}
-        {ready ? <p className="mt-1 text-xs text-muted-foreground">{formatTime(song.duration)} · Tap to play</p> : null}
+        {ready ? <p className="mt-1 text-xs text-muted-foreground">{formatTime(song.duration)}</p> : null}
       </div>
       {song.status === "converting" && song.progress == null ? (
         <span className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -72,8 +74,28 @@ export default function SongRow({ song, converting, onRetry, onRemove, onOpen }:
           <div className="h-full rounded-full bg-primary" style={{ width: `${song.progress}%` }} />
         </div>
       ) : null}
+      {ready ? (
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label={`Edit ${song.name}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            onEdit(song);
+          }}
+          onKeyDown={(event) => event.stopPropagation()}
+        >
+          <Pencil />
+        </Button>
+      ) : null}
       {song.status === "failed" ? (
-        <SongActions song={song} converting={converting} onRetry={onRetry} onRemove={onRemove} />
+        <SongActions
+          song={song}
+          converting={converting}
+          onRetry={onRetry}
+          onEdit={onEdit}
+          onRemove={onRemove}
+        />
       ) : null}
     </div>
   );

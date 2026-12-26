@@ -6,7 +6,7 @@ export default function CarmaMark({ size = 32 }: { size?: number }) {
       height={size}
       viewBox="0 0 512 512"
       role="img"
-      aria-label="carmaok"
+      aria-label="carmaoke"
     >
       <rect width="512" height="512" rx="112" fill="#1E2B3A" />
       <path

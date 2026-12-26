@@ -1,4 +1,4 @@
-# carmaok UI reference
+# carmaoke UI reference
 
 Accepted prototype screens captured from the Tauri frontend at 1040 × 720.
 Palette follows the Carma anthracite theme. Header uses the Carma mark and Carma-style `carma` wordmark with a thinner `ok`.

@@ -1,4 +1,4 @@
-# carmaok separation helper
+# carmaoke separation helper
 
 Separates a song WAV into `vocals.wav` and `instrumental.wav` inside the song folder using `demucs -n htdemucs_ft --two-stems vocals`.
 
@@ -12,7 +12,7 @@ poetry install
 Run it against a recording and an output folder:
 
 ```sh
-poetry run python -m carmaok_separation /path/to/original.wav /path/to/song-folder
+poetry run python -m carmaoke_separation /path/to/original.wav /path/to/song-folder
 ```
 
 Model weights download on the first conversion. While demucs runs, the helper prints `PROGRESS <percent>` lines to stdout for the app to display.
